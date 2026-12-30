@@ -120,3 +120,7 @@ python3 tests/e2e.py bin/aw-watcher-spotify
 ```
 
 The second one runs the built watcher against mock Spotify and ActivityWatch servers, in about 15 seconds.
+
+## Licence
+
+[MIT](LICENSE). The binaries also contain Blood and AWS-LC; their licences are in the `licenses` folder of each download.
