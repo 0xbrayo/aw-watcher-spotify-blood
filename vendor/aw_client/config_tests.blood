@@ -62,7 +62,10 @@ test "parse_config rejects invalid ports, negative intervals, and malformed TOML
 test "load_config reads aw-client.toml from the platform's ActivityWatch config directory" {
     provide { std.sys.MemFs, std.sys.Env.Test } {
         std.sys.Env.Test.set("HOME", "/home/me")
-        let dir = if std.os.macos() {
+        std.sys.Env.Test.set("LOCALAPPDATA", "/local")
+        let dir = if std.sys.host_is_windows() {
+            "/local/activitywatch/activitywatch/aw-client"
+        } else if std.os.macos() {
             "/home/me/Library/Application Support/activitywatch/aw-client"
         } else {
             "/home/me/.config/activitywatch/aw-client"

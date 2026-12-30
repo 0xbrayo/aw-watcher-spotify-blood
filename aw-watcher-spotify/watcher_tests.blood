@@ -60,7 +60,13 @@ test "config lives where ActivityWatch keeps it on each system" {
         std.sys.Env.Test.set("HOME", "/Users/a")
         assert config_dir_for("m", .Mac) == .Some("/Users/a/Library/Application Support/activitywatch/m")
         assert cache_dir_for("m", .Mac) == .Some("/Users/a/Library/Caches/activitywatch/m")
-        assert config_dir_for("m", .Other) == .Some("/Users/a/.config/activitywatch/m")
+        std.sys.Env.Test.set("LOCALAPPDATA", "/local")
+        assert config_dir_for("m", .Windows) == .Some("/local/activitywatch/activitywatch/m")
+        assert cache_dir_for("m", .Windows) == .Some("/local/activitywatch/activitywatch/Cache/m")
+        // `.Other` asks the standard library, which answers for the system the test runs on.
+        if !std.sys.host_is_windows() {
+            assert config_dir_for("m", .Other) == .Some("/Users/a/.config/activitywatch/m")
+        }
     }
 }
 
