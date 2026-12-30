@@ -50,7 +50,7 @@ pub layer TokenStore.File(path: str): TokenStore needs { std.sys.Fs } {
     }
 
     fn save(token: Token) fails { StoreError } {
-        let dir = std.path.parent(path) ?? ""
+        let dir = std.path.parent_in(std.path.host_flavor(), path) ?? ""
         if !dir.is_empty() {
             std.sys.Fs.make_dir_all(dir) catch { e => fail StoreError { detail: "$dir: ${e.kind.message()}" } }
         }

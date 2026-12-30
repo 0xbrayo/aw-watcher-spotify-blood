@@ -137,9 +137,15 @@ pub fn load_config(path: str) -> Config needs { std.sys.Fs } fails { ConfigError
     parse_config(raw, path)?
 }
 
+/// Creates the folder that `path` is in. `std.path.parent` would miss the `\` in Windows paths.
+priv fn make_folder_of(path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let dir = std.path.parent_in(std.path.host_flavor(), path) ?? ""
+    if !dir.is_empty() { std.sys.Fs.make_dir_all(dir)? }
+}
+
 priv fn write_template(path: str) needs { std.sys.Fs } fails { ConfigError } {
     try {
-        std.sys.Fs.make_dir_all(std.path.parent(path) ?? ".")?
+        make_folder_of(path)?
         std.sys.Fs.write(path, std.bytes.of_str(TEMPLATE.trim_start()))?
     } catch {
         e => fail ConfigError.Bad { path: path.clone(), detail: "can't create it: ${e.kind.message()}" }

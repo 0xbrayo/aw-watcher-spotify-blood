@@ -47,7 +47,7 @@ priv fn append_line(path: str, line: str, max_bytes: u64) needs { std.sys.Fs } f
     if size is .Some(s) {
         if s.len >= max_bytes { std.sys.Fs.rename(path, old_log_path(path))? }
     } else {
-        std.sys.Fs.make_dir_all(std.path.parent(path) ?? ".")?
+        make_folder_of(path)?
     }
     let fd = std.sys.Fs.open(path, .Append)?
     try { std.sys.Fs.write_all(fd, std.bytes.of_str("$line\n"))? } catch {
