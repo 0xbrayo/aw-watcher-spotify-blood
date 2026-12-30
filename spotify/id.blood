@@ -1,0 +1,124 @@
+namespace spotify
+
+/// What a Spotify ID names.
+@derive(Copy, Eq, Show)
+pub enum IdKind { Track, Album, Artist, Playlist, User, Show, Episode, Audiobook, Chapter }
+
+/// The kind as it is written in a URI or URL.
+pub fn IdKind.as_str(k: IdKind) -> str {
+    match k {
+        .Track => "track"
+        .Album => "album"
+        .Artist => "artist"
+        .Playlist => "playlist"
+        .User => "user"
+        .Show => "show"
+        .Episode => "episode"
+        .Audiobook => "audiobook"
+        .Chapter => "chapter"
+    }
+}
+
+/// The kind named by `s`, as it is written in a URI or URL.
+pub fn IdKind.from_str(s: str) -> Option<IdKind> {
+    match s {
+        "track" => .Some(IdKind.Track)
+        "album" => .Some(IdKind.Album)
+        "artist" => .Some(IdKind.Artist)
+        "playlist" => .Some(IdKind.Playlist)
+        "user" => .Some(IdKind.User)
+        "show" => .Some(IdKind.Show)
+        "episode" => .Some(IdKind.Episode)
+        "audiobook" => .Some(IdKind.Audiobook)
+        "chapter" => .Some(IdKind.Chapter)
+        _ => .None
+    }
+}
+
+/// A validated Spotify ID with its kind. Its fields are private, so an `Id` always names something
+/// that is safe to put in a URL.
+@derive(Eq, Show)
+pub struct Id {
+    priv id_kind: IdKind
+    priv value: str
+}
+
+priv fn is_valid_id(kind: IdKind, value: str) -> bool {
+    if value.is_empty() || value.len() > 256 { return false }
+    // Old usernames hold almost anything, and are percent-encoded on the way out.
+    if kind is .User { return !value.contains("/") && !value.contains(":") }
+    for i in 0..value.len() {
+        let b = value.byte(i)
+        let ok = (b >= '0' && b <= '9') || (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z')
+        if !ok { return false }
+    }
+    true
+}
+
+/// An ID from its bare form, such as `4uLU6hMCjMI75M1A2tKUQC`.
+pub fn Id.new(kind: IdKind, value: str) -> Id fails { SpotifyError } {
+    if !is_valid_id(kind, value) {
+        fail SpotifyError.Invalid { detail: "'$value' is not a Spotify ${kind.as_str()} ID" }
+    }
+    Id { id_kind: kind, value: value.clone() }
+}
+
+/// An ID from a URI (`spotify:track:…`) or a link (`https://open.spotify.com/track/…`, also with a
+/// locale such as `/intl-de/` in it).
+pub fn Id.parse(text: str) -> Id fails { SpotifyError } {
+    let t = text.trim()
+    let parts: Vec<str> = []
+    if t.starts_with("spotify:") {
+        parts = t.split(":")
+    } else if t.starts_with("https://open.spotify.com/") {
+        let path = t.split("?")[0].split("#")[0]
+        parts = path.split("/")
+    }
+    if parts.len() >= 3 {
+        let kind = IdKind.from_str(parts[parts.len() - 2])
+        if kind is .Some(k) {
+            return Id.new(k, parts[parts.len() - 1])?
+        }
+    }
+    fail SpotifyError.Invalid { detail: "'$text' is not a Spotify URI or link" }
+}
+
+pub fn Id.kind(i: Id) -> IdKind { i.id_kind }
+
+/// The bare ID.
+pub fn Id.id(i: Id) -> str { i.value.clone() }
+
+/// `spotify:<kind>:<id>`.
+pub fn Id.uri(i: Id) -> str { "spotify:${i.id_kind.as_str()}:${i.value}" }
+
+/// The `open.spotify.com` link.
+pub fn Id.url(i: Id) -> str { "https://open.spotify.com/${i.id_kind.as_str()}/${encode(i.value)}" }
+
+pub fn track_id(value: str) -> Id fails { SpotifyError } { Id.new(.Track, value)? }
+pub fn album_id(value: str) -> Id fails { SpotifyError } { Id.new(.Album, value)? }
+pub fn artist_id(value: str) -> Id fails { SpotifyError } { Id.new(.Artist, value)? }
+pub fn playlist_id(value: str) -> Id fails { SpotifyError } { Id.new(.Playlist, value)? }
+pub fn show_id(value: str) -> Id fails { SpotifyError } { Id.new(.Show, value)? }
+pub fn episode_id(value: str) -> Id fails { SpotifyError } { Id.new(.Episode, value)? }
+pub fn user_id(value: str) -> Id fails { SpotifyError } { Id.new(.User, value)? }
+
+priv fn expect_kind(i: Id, kind: IdKind) -> str fails { SpotifyError } {
+    if i.id_kind != kind {
+        fail SpotifyError.Invalid { detail: "expected a ${kind.as_str()} ID, got ${i.uri()}" }
+    }
+    i.id()
+}
+
+priv fn expect_playable(i: Id) -> str fails { SpotifyError } {
+    if !(i.id_kind is .Track | .Episode) {
+        fail SpotifyError.Invalid { detail: "expected a track or episode, got ${i.uri()}" }
+    }
+    i.uri()
+}
+
+/// Percent-encodes one URL component.
+priv fn encode(s: str) -> str {
+    let out = ""
+    std.url.encode_component(mut out, s)
+    out
+}

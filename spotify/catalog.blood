@@ -1,0 +1,110 @@
+namespace spotify
+
+// Endpoints that need no user. `market` is a country code such as `"SE"`, or `""` for none.
+//
+// Not here, because Spotify removed them in February 2026: an artist's top tracks and related
+// artists, new releases, categories, markets, other users' profiles and their playlists.
+
+/// The largest page `/search` answers.
+pub const SEARCH_MAX_LIMIT: u32 = 10
+
+priv fn joined_ids(ids: [Id], kind: IdKind, max: u64) -> str fails { SpotifyError } {
+    check_count(ids.len(), max)?
+    let out: Vec<str> = []
+    for i in ids { out.push(expect_kind(i, kind)?) }
+    std.text.join(out, ",")
+}
+
+priv fn check_count(n: u64, max: u64) fails { SpotifyError } {
+    if n == 0 || n > max { fail SpotifyError.Invalid { detail: "expected 1 to $max items, got $n" } }
+}
+
+pub fn Spotify.track(mut s: Spotify, id: Id, market: str = "") -> Track needs { http.Client, std.sys.Clock, TokenStore } fails { SpotifyError } {
+    get<Track>(mut s, "/tracks/${expect_kind(id, .Track)?}", [("market", market.clone())])?
+}
+
+pub fn Spotify.album(mut s: Spotify, id: Id, market: str = "") -> Album needs { http.Client, std.sys.Clock, TokenStore } fails { SpotifyError } {
+    get<Album>(mut s, "/albums/${expect_kind(id, .Album)?}", [("market", market.clone())])?
+}
+
+pub fn Spotify.album_tracks(mut s: Spotify, id: Id, limit: u32 = 20, offset: u32 = 0) -> Page<SimplifiedTrack> needs { http.Client, std.sys.Clock, TokenStore } fails { SpotifyError } {
+    get<Page<SimplifiedTrack>>(mut s, "/albums/${expect_kind(id, .Album)?}/tracks", [("limit", "$limit"), ("offset", "$offset")])?
+}
+
+pub fn Spotify.artist(mut s: Spotify, id: Id) -> Artist needs { http.Client, std.sys.Clock, TokenStore } fails { SpotifyError } {
+    get<Artist>(mut s, "/artists/${expect_kind(id, .Artist)?}", [])?
+}
+
+/// `groups` picks from `album`, `single`, `appears_on` and `compilation`; empty means all.
+pub fn Spotify.artist_albums(mut s: Spotify, id: Id, groups: [str], limit: u32 = 20, offset: u32 = 0) -> Page<SimplifiedAlbum> needs { http.Client, std.sys.Clock, TokenStore } fails { SpotifyError } {
+    get<Page<SimplifiedAlbum>>(mut s, "/artists/${expect_kind(id, .Artist)?}/albums", [
+        ("include_groups", std.text.join(groups.to_vec(), ",")),
+        ("limit", "$limit"),
+        ("offset", "$offset"),
+    ])?
+}
+
+pub fn Spotify.podcast(mut s: Spotify, id: Id, market: str = "") -> Podcast needs { http.Client, std.sys.Clock, TokenStore } fails { SpotifyError } {
+    get<Podcast>(mut s, "/shows/${expect_kind(id, .Show)?}", [("market", market.clone())])?
+}
+
+pub fn Spotify.podcast_episodes(mut s: Spotify, id: Id, limit: u32 = 20, offset: u32 = 0) -> Page<Episode> needs { http.Client, std.sys.Clock, TokenStore } fails { SpotifyError } {
+    get<Page<Episode>>(mut s, "/shows/${expect_kind(id, .Show)?}/episodes", [("limit", "$limit"), ("offset", "$offset")])?
+}
+
+pub fn Spotify.episode(mut s: Spotify, id: Id, market: str = "") -> Episode needs { http.Client, std.sys.Clock, TokenStore } fails { SpotifyError } {
+    get<Episode>(mut s, "/episodes/${expect_kind(id, .Episode)?}", [("market", market.clone())])?
+}
+
+@derive(std.Json)
+priv struct TracksReply { tracks: Vec<Option<Track>> }
+@derive(std.Json)
+priv struct ArtistsReply { artists: Vec<Option<Artist>> }
+@derive(std.Json)
+priv struct AlbumsReply { albums: Vec<Option<Album>> }
+
+/// Up to 50 tracks, in the order asked for; `.None` for one that doesn't exist. Spotify offers the
+/// batch endpoints on its Personal tier.
+pub fn Spotify.tracks(mut s: Spotify, ids: [Id], market: str = "") -> Vec<Option<Track>> needs { http.Client, std.sys.Clock, TokenStore } fails { SpotifyError } {
+    get<TracksReply>(mut s, "/tracks", [("ids", joined_ids(ids, .Track, 50)?), ("market", market.clone())])?.tracks
+}
+
+/// Up to 50 artists, as `Spotify.tracks`.
+pub fn Spotify.artists(mut s: Spotify, ids: [Id]) -> Vec<Option<Artist>> needs { http.Client, std.sys.Clock, TokenStore } fails { SpotifyError } {
+    get<ArtistsReply>(mut s, "/artists", [("ids", joined_ids(ids, .Artist, 50)?)])?.artists
+}
+
+/// Up to 20 albums, as `Spotify.tracks`.
+pub fn Spotify.albums(mut s: Spotify, ids: [Id], market: str = "") -> Vec<Option<Album>> needs { http.Client, std.sys.Clock, TokenStore } fails { SpotifyError } {
+    get<AlbumsReply>(mut s, "/albums", [("ids", joined_ids(ids, .Album, 20)?), ("market", market.clone())])?.albums
+}
+
+/// Searches for `query` in each of `kinds`. `limit` counts per kind, up to `SEARCH_MAX_LIMIT`.
+pub fn Spotify.search(mut s: Spotify, query: str, kinds: [IdKind], market: str = "", limit: u32 = 5, offset: u32 = 0) -> SearchResult needs { http.Client, std.sys.Clock, TokenStore } fails { SpotifyError } {
+    if limit == 0 || limit > SEARCH_MAX_LIMIT {
+        fail SpotifyError.Invalid { detail: "search limit must be 1 to $SEARCH_MAX_LIMIT, got $limit" }
+    }
+    if query.is_empty() || kinds.len() == 0 {
+        fail SpotifyError.Invalid { detail: "search needs a query and at least one kind" }
+    }
+    get<SearchResult>(mut s, "/search", [
+        ("q", query.clone()),
+        ("type", std.text.join([k.as_str() for k in kinds], ",")),
+        ("market", market.clone()),
+        ("limit", "$limit"),
+        ("offset", "$offset"),
+    ])?
+}
+
+pub fn Spotify.playlist(mut s: Spotify, id: Id, market: str = "") -> Playlist needs { http.Client, std.sys.Clock, TokenStore } fails { SpotifyError } {
+    get<Playlist>(mut s, "/playlists/${expect_kind(id, .Playlist)?}", [("market", market.clone())])?
+}
+
+/// Spotify's own editorial playlists answer 404.
+pub fn Spotify.playlist_items(mut s: Spotify, id: Id, limit: u32 = 100, offset: u32 = 0) -> Page<PlaylistItem> needs { http.Client, std.sys.Clock, TokenStore } fails { SpotifyError } {
+    get<Page<PlaylistItem>>(mut s, "/playlists/${expect_kind(id, .Playlist)?}/items", [
+        ("additional_types", "track,episode"),
+        ("limit", "$limit"),
+        ("offset", "$offset"),
+    ])?
+}

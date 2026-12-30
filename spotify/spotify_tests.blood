@@ -1,0 +1,174 @@
+namespace spotify
+
+priv const TOKEN_JSON: str = r#"{"access_token":"new-access","token_type":"Bearer","expires_in":3600,"scope":"user-read-currently-playing"}"#
+priv const TRACK_JSON: str = r#"{"type":"track","id":"4uLU6hMCjMI75M1A2tKUQC","name":"Song","uri":"spotify:track:4uLU6hMCjMI75M1A2tKUQC","duration_ms":213573,"artists":[{"id":"a1","name":"Artist","uri":"spotify:artist:a1"}],"album":{"id":"b1","name":"Album","uri":"spotify:album:b1"},"popularity":null}"#
+
+priv fn token_until(expires_at: i64, refresh: Option<str>) -> Token {
+    Token { access_token: "old-access", refresh_token: refresh.clone(), scope: SCOPE_USER_READ_CURRENTLY_PLAYING, expires_at }
+}
+
+priv fn test_client() -> Spotify {
+    Spotify.pkce("my-client", "http://127.0.0.1:8088", [SCOPE_USER_READ_CURRENTLY_PLAYING])
+}
+
+test "IDs parse from URIs and links, and refuse anything that could change a URL" {
+    let want = track_id("4uLU6hMCjMI75M1A2tKUQC")?
+    assert Id.parse("spotify:track:4uLU6hMCjMI75M1A2tKUQC")? == want
+    assert Id.parse("https://open.spotify.com/track/4uLU6hMCjMI75M1A2tKUQC?si=abc")? == want
+    assert Id.parse("https://open.spotify.com/intl-de/track/4uLU6hMCjMI75M1A2tKUQC")? == want
+    assert want.uri() == "spotify:track:4uLU6hMCjMI75M1A2tKUQC"
+    for bad in ["", "track", "spotify:track:", "spotify:track:../me", "spotify:nope:abc", "https://evil.example/track/abc"] {
+        assert (try Id.parse(bad)).is_err()
+    }
+    assert (try track_id("a/b?c")).is_err()
+}
+
+test "the PKCE challenge matches the example in RFC 7636" {
+    assert challenge_for("dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk") == "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM"
+}
+
+test "a login URL carries the challenge and never the verifier" {
+    provide { std.sys.Random.Fixed } {
+        let login = test_client().begin_login()?
+        assert login.url.starts_with("https://accounts.spotify.com/authorize?client_id=my-client&response_type=code")
+        assert login.url.contains("redirect_uri=http%3A%2F%2F127.0.0.1%3A8088")
+        assert login.url.contains("code_challenge_method=S256")
+        assert !login.url.contains(login.verifier)
+        assert login.verifier.len() >= 43 && login.verifier.len() <= 128
+    }
+}
+
+test "a redirect only counts with the state of this login" {
+    let login = Login { url: "", state: "s1", verifier: "v" }
+    assert read_callback(login, "code=abc&state=s1") == Callback.Code { code: "abc" }
+    assert read_callback(login, "error=access_denied&state=s1") == Callback.Refused { reason: "access_denied" }
+    assert read_callback(login, "code=abc&state=other") == Callback.Unrelated
+    assert read_callback(login, "code=abc") == Callback.Unrelated
+    assert read_callback(login, "") == Callback.Unrelated
+}
+
+test "tokens only go over https or to this machine" {
+    for ok in ["https://proxy.example/v1", "http://127.0.0.1:9000/v1"] { assert is_safe_base(ok) }
+    for bad in ["http://api.spotify.com/v1", "http://127.0.0.1.evil.example", "http://127.0.0.1:x@evil.example", "ftp://127.0.0.1"] {
+        assert !is_safe_base(bad)
+    }
+}
+
+test "an expired token is refreshed, saved, and keeps the refresh token Spotify didn't replace" {
+    provide { http.Client.Stub(.empty()), std.sys.Clock.Test, std.sys.MemFs, TokenStore.File("/cache/token.json") } {
+        TokenStore.save(token_until(10, .Some("refresh-1")))?
+        http.ClientStubCtrl.on_post("/api/token", 200, TOKEN_JSON)
+        http.ClientStubCtrl.on_get("/v1/me/player/currently-playing", 204, "")
+        let s = test_client()
+        assert s.currently_playing()? is .None
+        let .Some(saved) = TokenStore.load() else { assert false; return }
+        assert saved.access_token == "new-access"
+        assert saved.refresh_token == .Some("refresh-1")
+        assert saved.expires_at == 3600
+    }
+}
+
+test "a revoked login is forgotten, but a server error keeps it" {
+    provide { http.Client.Stub(.empty()), std.sys.Clock.Test, std.sys.MemFs, TokenStore.File("/cache/token.json") } {
+        TokenStore.save(token_until(10, .Some("refresh-1")))?
+        http.ClientStubCtrl.on_post("/api/token", 503, "busy")
+        let s = test_client()
+        match (try s.currently_playing()) {
+            .Ok(_) => assert false
+            .Err(e) => { assert e.is_retryable(); assert !e.needs_login() }
+        }
+        assert TokenStore.load() is .Some(_)
+    }
+    provide { http.Client.Stub(.empty()), std.sys.Clock.Test, std.sys.MemFs, TokenStore.File("/cache/token.json") } {
+        TokenStore.save(token_until(10, .Some("refresh-1")))?
+        http.ClientStubCtrl.on_post("/api/token", 400, r#"{"error":"invalid_grant","error_description":"Refresh token revoked"}"#)
+        let s = test_client()
+        match (try s.currently_playing()) {
+            .Ok(_) => assert false
+            .Err(e) => { assert e.needs_login(); assert !e.is_retryable() }
+        }
+        assert TokenStore.load() is .None
+        assert !s.is_logged_in()
+    }
+}
+
+test "a saved token without a needed scope does not count as a login" {
+    provide { std.sys.Clock.Test, std.sys.MemFs, TokenStore.File("/cache/token.json") } {
+        TokenStore.save(token_until(9_999, .Some("r")))?
+        let narrow = test_client()
+        assert narrow.is_logged_in()
+        let wide = Spotify.pkce("my-client", "http://127.0.0.1:8088", [SCOPE_USER_READ_CURRENTLY_PLAYING, SCOPE_USER_TOP_READ])
+        assert !wide.is_logged_in()
+    }
+}
+
+test "tracks, episodes, ads and unknown items all decode" {
+    let playing = std.json.decode<CurrentlyPlaying>("{\"is_playing\":true,\"progress_ms\":null,\"context\":null,\"currently_playing_type\":\"track\",\"item\":$TRACK_JSON}")?
+    let .Some(raw) = playing.item else { assert false; return }
+    let .Track(t) = raw.decode()? else { assert false; return }
+    assert t.name == "Song"
+    assert t.artists[0].name == "Artist"
+
+    let ad = std.json.decode<CurrentlyPlaying>(r#"{"is_playing":true,"currently_playing_type":"ad","item":null}"#)?
+    assert ad.item is .None
+
+    let episode = RawPlayable { json: r#"{"type":"episode","id":"e1","name":"Ep","uri":"spotify:episode:e1","show":{"id":"s1","name":"Pod","uri":"spotify:show:s1","publisher":"Pub"}}"# }
+    let .Episode(e) = episode.decode()? else { assert false; return }
+    assert e.show is .Some(_)
+
+    let chapter = RawPlayable { json: r#"{"type":"chapter","name":"Ch 1","uri":"spotify:chapter:c1"}"# }
+    assert chapter.decode()? == Playable.Other { kind: "chapter", uri: "spotify:chapter:c1", name: "Ch 1" }
+}
+
+test "pages follow next, and refuse to take the token anywhere else" {
+    provide { http.Client.Stub(.empty()), std.sys.Clock.Test, TokenStore.Discard } {
+        let s = test_client().with_token(token_until(9_999, .None))
+        http.ClientStubCtrl.on(.Get, .Target { target: "/v1/me/top/tracks?time_range=short_term&limit=1&offset=0" }, 200, "{\"items\":[$TRACK_JSON,null],\"next\":\"https://api.spotify.com/v1/me/top/tracks?offset=1&limit=1\"}")
+        http.ClientStubCtrl.on(.Get, .Target { target: "/v1/me/top/tracks?offset=1&limit=1" }, 200, r#"{"items":[],"next":null}"#)
+        let first = s.top_tracks(.Short, 1)?
+        assert first.items.len() == 2
+        assert first.items[1] is .None
+        let .Some(second) = s.next_page(first)? else { assert false; return }
+        assert second.items.is_empty()
+        assert s.next_page(second)? is .None
+
+        let forged = Page<Track> { items: [], limit: .None, offset: .None, total: .None, next: .Some("https://api.spotify.com.evil.example/v1/x"), cursors: .None }
+        assert (try s.next_page(forged)) is .Err(SpotifyError.Invalid { .. })
+    }
+}
+
+test "API errors keep Spotify's message" {
+    provide { http.Client.Stub(.empty()), std.sys.Clock.Test, TokenStore.Discard } {
+        let s = test_client().with_token(token_until(9_999, .None))
+        http.ClientStubCtrl.on_put("/v1/me/player/pause", 403, r#"{"error":{"status":403,"message":"Player command failed: Premium required","reason":"PREMIUM_REQUIRED"}}"#)
+        let got = try s.pause()
+        assert got is .Err(SpotifyError.Api { status: 403, .. })
+        http.ClientStubCtrl.on_get("/v1/me", 429, r#"{"error":{"status":429,"message":"Too many requests","reason":"QUOTA_EXCEEDED"}}"#)
+        assert (try s.me()) is .Err(SpotifyError.RateLimited { .. })
+    }
+}
+
+test "bad arguments fail before anything is sent" {
+    provide { http.Client.Stub(.empty()), std.sys.Clock.Test, TokenStore.Discard } {
+        let s = test_client().with_token(token_until(9_999, .None))
+        assert (try s.track(album_id("abc")?)) is .Err(SpotifyError.Invalid { .. })
+        assert (try s.enqueue(playlist_id("abc")?)) is .Err(SpotifyError.Invalid { .. })
+        assert (try s.search("x", [IdKind.Track], "", 50)) is .Err(SpotifyError.Invalid { .. })
+        assert (try s.library_add([])) is .Err(SpotifyError.Invalid { .. })
+        assert (try s.set_volume(101)) is .Err(SpotifyError.Invalid { .. })
+    }
+}
+
+test "the callback page answers on every path and keeps only this login's answer" {
+    let answer = std.sync.Shared.new_mutex<Option<str>>(.None)
+    defer std.sync.Shared.release_mutex(move answer)
+    let for_app = answer.share()
+    let login = Login { url: "", state: "s1", verifier: "v" }
+    provide { CallbackApp(login, move for_app), http.Call.Loopback } {
+        assert http.call(.Get, "/favicon.ico").status == 400
+        assert http.call(.Get, "/cb?code=evil&state=wrong").status == 400
+        assert std.sync.Shared.with_mutex(answer, { a => a.is_none() })
+        assert http.call(.Get, "/?code=abc&state=s1").status == 200
+        assert std.sync.Shared.with_mutex(answer, { a => a.clone() }) == .Some("code=abc&state=s1")
+    }
+}

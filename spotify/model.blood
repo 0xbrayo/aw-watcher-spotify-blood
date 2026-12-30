@@ -1,0 +1,304 @@
+namespace spotify
+
+// Spotify drops fields, and sends `null` in others, without a new API version. A field is only
+// required here when nothing useful can be done without it.
+
+@derive(std.Json, Eq, Show)
+pub struct Image {
+    pub url: str
+    pub width: Option<u32>
+    pub height: Option<u32>
+}
+
+@derive(std.Json, Eq, Show)
+pub struct SimplifiedArtist {
+    /// `.None` for local files.
+    pub id: Option<str>
+    pub name: str
+    pub uri: Option<str>
+}
+
+@derive(std.Json, Eq, Show)
+pub struct Artist {
+    pub id: str
+    pub name: str
+    pub uri: str
+    pub genres: Vec<str> = []
+    pub images: Vec<Image> = []
+}
+
+@derive(std.Json, Eq, Show)
+pub struct SimplifiedAlbum {
+    pub id: Option<str>
+    pub name: str
+    pub uri: Option<str>
+    pub album_type: Option<str>
+    pub total_tracks: Option<u32>
+    pub release_date: Option<str>
+    pub release_date_precision: Option<str>
+    pub artists: Vec<SimplifiedArtist> = []
+    pub images: Vec<Image> = []
+}
+
+@derive(std.Json, Eq, Show)
+pub struct Album {
+    pub id: str
+    pub name: str
+    pub uri: str
+    pub album_type: Option<str>
+    pub total_tracks: Option<u32>
+    pub release_date: Option<str>
+    pub release_date_precision: Option<str>
+    pub label: Option<str>
+    pub artists: Vec<SimplifiedArtist> = []
+    pub images: Vec<Image> = []
+    pub tracks: Option<Page<SimplifiedTrack>>
+}
+
+/// A track as it appears inside an album.
+@derive(std.Json, Eq, Show)
+pub struct SimplifiedTrack {
+    pub id: Option<str>
+    pub name: str
+    pub uri: str
+    pub duration_ms: u64 = 0
+    pub track_number: Option<u32>
+    pub disc_number: Option<u32>
+    pub explicit: Option<bool>
+    pub artists: Vec<SimplifiedArtist> = []
+}
+
+@derive(std.Json, Eq, Show)
+pub struct Track {
+    /// `.None` for local files.
+    pub id: Option<str>
+    pub name: str
+    pub uri: str
+    pub duration_ms: u64 = 0
+    pub track_number: Option<u32>
+    pub disc_number: Option<u32>
+    pub explicit: Option<bool>
+    pub is_local: Option<bool>
+    pub is_playable: Option<bool>
+    pub artists: Vec<SimplifiedArtist> = []
+    pub album: Option<SimplifiedAlbum>
+}
+
+/// A podcast. Spotify calls it a show, but `Show` is Blood's printing trait.
+@derive(std.Json, Eq, Show)
+pub struct Podcast {
+    pub id: str
+    pub name: str
+    pub uri: str
+    pub publisher: Option<str>
+    pub description: Option<str>
+    pub media_type: Option<str>
+    pub total_episodes: Option<u32>
+    pub images: Vec<Image> = []
+}
+
+@derive(std.Json, Copy, Eq, Show)
+pub struct ResumePoint {
+    pub fully_played: bool
+    pub resume_position_ms: u64
+}
+
+@derive(std.Json, Eq, Show)
+pub struct Episode {
+    pub id: str
+    pub name: str
+    pub uri: str
+    pub duration_ms: u64 = 0
+    pub description: Option<str>
+    pub release_date: Option<str>
+    pub explicit: Option<bool>
+    pub resume_point: Option<ResumePoint>
+    /// `.None` when the episode came from its own show's list.
+    pub show: Option<Podcast>
+    pub images: Vec<Image> = []
+}
+
+/// Something that can play.
+@derive(Eq, Show)
+pub enum Playable {
+    Track(Track)
+    Episode(Episode)
+    /// A type this client doesn't know, such as an audiobook chapter.
+    Other { kind: str, uri: str, name: str }
+}
+
+pub fn Playable.uri(p: Playable) -> str {
+    match p {
+        .Track(t) => t.uri.clone()
+        .Episode(e) => e.uri.clone()
+        .Other { uri, .. } => uri.clone()
+    }
+}
+
+pub fn Playable.name(p: Playable) -> str {
+    match p {
+        .Track(t) => t.name.clone()
+        .Episode(e) => e.name.clone()
+        .Other { name, .. } => name.clone()
+    }
+}
+
+/// A `Playable` still as JSON. Decoding it on demand means one unknown item can't make a whole
+/// response unreadable.
+@derive(std.Json, Eq, Show)
+@std.Json(transparent)
+pub struct RawPlayable {
+    @std.Json(raw: true)
+    pub json: str
+}
+
+@derive(std.Json)
+priv struct PlayableHead {
+    @std.Json(rename: "type")
+    kind: str = "track"
+    uri: Option<str>
+    name: Option<str>
+}
+
+pub fn RawPlayable.decode(r: RawPlayable) -> Playable fails { SpotifyError } {
+    try {
+        let head = std.json.decode<PlayableHead>(r.json)?
+        match head.kind {
+            "track" => Playable.Track(std.json.decode<Track>(r.json)?)
+            "episode" => Playable.Episode(std.json.decode<Episode>(r.json)?)
+            _ => Playable.Other { kind: head.kind.clone(), uri: head.uri ?? "", name: head.name ?? "" }
+        }
+    } catch {
+        b => fail SpotifyError.Decode { detail: "playable item: ${b.format()}" }
+    }
+}
+
+/// What playback was started from: an album, artist, playlist or show.
+@derive(std.Json, Eq, Show)
+pub struct Context {
+    @std.Json(rename: "type")
+    pub kind: Option<str>
+    pub uri: Option<str>
+}
+
+@derive(std.Json, Eq, Show)
+pub struct Device {
+    pub id: Option<str>
+    pub name: str
+    @std.Json(rename: "type")
+    pub kind: str
+    pub is_active: bool = false
+    pub is_private_session: bool = false
+    pub is_restricted: bool = false
+    pub volume_percent: Option<u32>
+    pub supports_volume: Option<bool>
+}
+
+@derive(std.Json, Eq, Show)
+pub struct CurrentlyPlaying {
+    pub is_playing: bool = false
+    /// `track`, `episode`, `ad` or `unknown`.
+    pub currently_playing_type: Option<str>
+    pub progress_ms: Option<u64>
+    pub timestamp: Option<i64>
+    /// `.None` during ads and in private sessions.
+    pub item: Option<RawPlayable>
+    pub context: Option<Context>
+}
+
+@derive(std.Json, Eq, Show)
+pub struct PlaybackState {
+    pub device: Device
+    pub is_playing: bool = false
+    pub shuffle_state: bool = false
+    /// `off`, `track` or `context`.
+    pub repeat_state: str = "off"
+    pub currently_playing_type: Option<str>
+    pub progress_ms: Option<u64>
+    pub timestamp: Option<i64>
+    pub item: Option<RawPlayable>
+    pub context: Option<Context>
+}
+
+@derive(std.Json, Eq, Show)
+pub struct Queue {
+    pub currently_playing: Option<RawPlayable>
+    pub queue: Vec<RawPlayable> = []
+}
+
+@derive(std.Json, Eq, Show)
+pub struct User {
+    pub id: str
+    pub display_name: Option<str>
+    /// Stable, unlike `id`. Spotify asks apps to link accounts by this.
+    pub account_id: Option<str>
+    pub uri: Option<str>
+    pub images: Vec<Image> = []
+}
+
+@derive(std.Json, Eq, Show)
+pub struct Playlist {
+    pub id: str
+    pub name: str
+    pub uri: str
+    pub description: Option<str>
+    pub collaborative: Option<bool>
+    pub public: Option<bool>
+    pub snapshot_id: Option<str>
+    pub owner: Option<User>
+    pub images: Option<Vec<Image>>
+}
+
+@derive(std.Json, Eq, Show)
+pub struct PlaylistItem {
+    pub added_at: Option<str>
+    pub is_local: Option<bool>
+    /// `.None` when the item is no longer available.
+    pub item: Option<RawPlayable>
+}
+
+@derive(std.Json, Eq, Show)
+pub struct SavedTrack { pub added_at: str, pub track: Track }
+
+@derive(std.Json, Eq, Show)
+pub struct SavedAlbum { pub added_at: str, pub album: Album }
+
+@derive(std.Json, Eq, Show)
+pub struct SavedShow { pub added_at: str, pub show: Podcast }
+
+@derive(std.Json, Eq, Show)
+pub struct SavedEpisode { pub added_at: str, pub episode: Episode }
+
+@derive(std.Json, Eq, Show)
+pub struct PlayHistory {
+    pub track: Track
+    pub played_at: str
+    pub context: Option<Context>
+}
+
+@derive(std.Json, Eq, Show)
+pub struct Cursors { pub before: Option<str>, pub after: Option<str> }
+
+/// One page of a list. `Spotify.next_page` fetches the one after it.
+@derive(std.Json, Eq, Show)
+pub struct Page<T> {
+    /// Spotify sends `null` for an entry that has since disappeared.
+    pub items: Vec<Option<T>>
+    pub limit: Option<u32>
+    pub offset: Option<u32>
+    pub total: Option<u32>
+    /// The URL of the next page.
+    pub next: Option<str>
+    /// Set on lists that move by cursor instead of by offset.
+    pub cursors: Option<Cursors>
+}
+
+@derive(std.Json, Eq, Show)
+pub struct SearchResult {
+    pub tracks: Option<Page<Track>>
+    pub artists: Option<Page<Artist>>
+    pub albums: Option<Page<SimplifiedAlbum>>
+    pub playlists: Option<Page<Playlist>>
+    pub shows: Option<Page<Podcast>>
+    pub episodes: Option<Page<Episode>>
+}

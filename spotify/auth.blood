@@ -1,0 +1,205 @@
+namespace spotify
+
+/// One login attempt: open `url` in a browser, then hand what comes back to `Spotify.finish_login`.
+/// It has no `Show`: `verifier` is a secret.
+pub struct Login {
+    pub url: str
+    priv state: str
+    priv verifier: str
+}
+
+/// `n` random bytes as URL-safe text.
+priv fn random_text(n: u64) -> str needs { std.sys.Random } fails { SpotifyError } {
+    let bytes = std.sys.Random.bytes(n) catch {
+        _e => fail SpotifyError.Invalid { detail: "the system has no random bytes" }
+    }
+    std.enc.base64_str(bytes, .UrlNoPad)
+}
+
+/// The PKCE challenge for `verifier` (RFC 7636, `S256`).
+priv fn challenge_for(verifier: str) -> str {
+    let digest = std.crypto.sha256(std.bytes.of_str(verifier))
+    std.enc.base64_str(digest, .UrlNoPad)
+}
+
+/// Starts a login. Every attempt gets its own state and verifier.
+pub fn Spotify.begin_login(s: Spotify) -> Login needs { std.sys.Random } fails { SpotifyError } {
+    if s.flow is .ClientCredentials {
+        fail SpotifyError.Invalid { detail: "the client credentials flow has no user to log in" }
+    }
+    let state = random_text(24)?
+    // 64 bytes make 86 characters. RFC 7636 wants 43 to 128.
+    let verifier = random_text(64)?
+    let query: Vec<(str, str)> = [
+        ("client_id", s.client_id.clone()),
+        ("response_type", "code"),
+        ("redirect_uri", s.redirect_uri.clone()),
+        ("scope", std.text.join(s.scopes, " ")),
+        ("state", state.clone()),
+    ]
+    if s.flow is .AuthCodePkce {
+        query.push(("code_challenge_method", "S256"))
+        query.push(("code_challenge", challenge_for(verifier)))
+    }
+    Login { url: with_query("${s.auth_base}/authorize", query), state, verifier }
+}
+
+/// What a redirect says about the login it belongs to.
+@derive(Eq)
+priv enum Callback {
+    Code { code: str }
+    Refused { reason: str }
+    /// Not an answer to this login: a favicon request, an old tab, or a forged link.
+    Unrelated
+}
+
+/// The value of `key` in `query`, unless it is missing, empty or malformed.
+priv fn param(query: str, key: str) -> Option<str> {
+    let value = std.url.query_param(query, key) catch {
+        NotFound { .. } => return .None
+        std.Malformed { .. } => return .None
+    }
+    if value.is_empty() { .None } else { .Some(value) }
+}
+
+priv fn read_callback(login: Login, query: str) -> Callback {
+    if param(query, "state") != Option.Some(login.state.clone()) { return Callback.Unrelated }
+    if param(query, "error") is .Some(reason) { return Callback.Refused { reason: reason.clone() } }
+    if param(query, "code") is .Some(code) { return Callback.Code { code: code.clone() } }
+    Callback.Unrelated
+}
+
+/// Finishes `login` with the URL the browser was redirected to, for programs that catch the
+/// redirect themselves or ask the user to paste it.
+pub fn Spotify.finish_login(
+    mut s: Spotify,
+    login: Login,
+    redirected_url: str,
+) needs { http.Client, std.sys.Clock, TokenStore } fails { SpotifyError } {
+    let at = redirected_url.find("?") catch {
+        NotFound { .. } => fail SpotifyError.Invalid { detail: "the redirect URL has no query" }
+    }
+    let query = redirected_url[at + 1..redirected_url.len()]
+    match read_callback(login, query) {
+        .Code { code } => exchange_code(mut s, login, code)?
+        .Refused { reason } => fail SpotifyError.Auth { status: 0, code: reason.clone(), description: "the login was refused" }
+        .Unrelated => fail SpotifyError.Invalid { detail: "the redirect doesn't belong to this login" }
+    }
+}
+
+priv fn exchange_code(
+    mut s: Spotify,
+    login: Login,
+    code: str,
+) needs { http.Client, std.sys.Clock, TokenStore } fails { SpotifyError } {
+    let form: Vec<(str, str)> = [
+        ("grant_type", "authorization_code"),
+        ("code", code.clone()),
+        ("redirect_uri", s.redirect_uri.clone()),
+    ]
+    if s.flow is .AuthCodePkce {
+        form.push(("client_id", s.client_id.clone()))
+        form.push(("code_verifier", login.verifier.clone()))
+    }
+    // An earlier login's refresh token must not outlive this one.
+    s.token = .None
+    request_token(mut s, form)?
+}
+
+/// Why `Spotify.wait_for_login` ended without a login.
+@derive(Eq, Show)
+pub enum LoginError {
+    /// The redirect URI isn't one this machine can listen on.
+    BadRedirectUri { detail: str }
+    /// The port is taken, or listening failed in some other way.
+    Listen { detail: str }
+    TimedOut
+    /// A signal arrived.
+    Interrupted
+}
+
+/// The loopback port a redirect URI names.
+priv fn loopback_port(redirect_uri: str) -> u16 fails { LoginError } {
+    let prefix = "http://127.0.0.1:"
+    if !redirect_uri.starts_with(prefix) {
+        fail LoginError.BadRedirectUri { detail: "'$redirect_uri' must start with $prefix (Spotify refuses `localhost`)" }
+    }
+    let rest = redirect_uri[prefix.len()..redirect_uri.len()].clone()
+    let port = std.num.parse_u16(rest.split("/")[0]) catch {
+        std.Malformed { .. } => 0
+        std.Overflow { .. } => 0
+    }
+    if port == 0 { fail LoginError.BadRedirectUri { detail: "'$redirect_uri' has no valid port" } }
+    port
+}
+
+priv const PAGE_DONE: str = "Spotify's answer has arrived. You can close this tab."
+priv const PAGE_REFUSED: str = "Spotify did not log you in. You can close this tab."
+priv const PAGE_UNRELATED: str = "This link does not belong to the current login."
+
+/// Answers the redirect. An unrelated request is refused and leaves the login waiting, so another
+/// page on this machine can't end it.
+priv layer CallbackApp(
+    login: Login,
+    move answer: std.sync.Shared<std.sync.Mutex<Option<str>>>,
+): http.App {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        b.add(.Get, "/", 0)?
+        b.add(.Get, "/*path", 1)?
+    }
+
+    fn handle(mut req: http.Request) -> http.Response {
+        if http.unmatched_response(req) is .Some(r) { return r }
+        let query = std.text.from_utf8_lossy(req.query())
+        let kind = read_callback(login, query)
+        if kind is .Unrelated { return http.Response.text(400, PAGE_UNRELATED.clone()) }
+        std.sync.Shared.with_mutex(answer, { mut a => a = .Some(query.clone()) })
+        if kind is .Code { .. } { http.Response.text(200, PAGE_DONE.clone()) } else { http.Response.text(200, PAGE_REFUSED.clone()) }
+    }
+}
+
+/// Listens on the redirect URI (`http://127.0.0.1:<port>…`) until the browser comes back, and
+/// finishes the login. Open `login.url` after `on_ready` runs: only then is the port listening.
+pub fn Spotify.wait_for_login(
+    mut s: Spotify,
+    login: Login,
+    signals: std.sys.SignalWatcher,
+    timeout_ms: u64,
+    on_ready: () -> (),
+) needs {
+    http.Client, TokenStore, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Signals,
+} fails { SpotifyError, LoginError } {
+    let port = loopback_port(s.redirect_uri)?
+    let listener = http.listen(port) catch {
+        e => fail LoginError.Listen { detail: "port $port: ${e.kind.message()}" }
+    }
+    defer std.sys.Net.close_quiet(move listener)
+    on_ready()
+
+    let answer = std.sync.Shared.new_mutex<Option<str>>(.None)
+    defer std.sync.Shared.release_mutex(move answer)
+    let for_app = answer.share()
+    let timer = std.time.Timer.start()
+    let timed_out = false
+    provide { CallbackApp(login, move for_app) } {
+        let options = http.ServeOptions { tick_ms: .Some(100), drain_ms: 1_000 }
+        http.serve_on_signals(listener, signals, options, { _ms =>
+            if std.sync.Shared.with_mutex(answer, { a => a.is_some() }) { return .Stop }
+            if timer.elapsed_ms() >= timeout_ms {
+                timed_out = true
+                return .Stop
+            }
+            .Continue
+        }) catch {
+            std.sys.IoError { kind, .. } => fail LoginError.Listen { detail: "port $port: ${kind.message()}" }
+            _ => fail LoginError.Listen { detail: "callback routes" }
+        }
+    }
+    let got = std.sync.Shared.with_mutex(answer, { a => a.clone() })
+    if got is .Some(query) {
+        s.finish_login(login, "?$query")?
+        return
+    }
+    if timed_out { fail LoginError.TimedOut }
+    fail LoginError.Interrupted
+}

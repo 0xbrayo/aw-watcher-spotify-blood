@@ -1,0 +1,176 @@
+namespace spotify
+
+// The current user's profile, library and playlists.
+
+/// The period `Spotify.top_tracks` and `Spotify.top_artists` look at.
+@derive(Copy, Eq, Show)
+pub enum TimeRange {
+    /// About 4 weeks.
+    Short
+    /// About 6 months.
+    Medium
+    /// About a year.
+    Long
+}
+
+pub fn TimeRange.as_str(t: TimeRange) -> str {
+    match t {
+        .Short => "short_term"
+        .Medium => "medium_term"
+        .Long => "long_term"
+    }
+}
+
+pub fn Spotify.me(mut s: Spotify) -> User needs { http.Client, std.sys.Clock, TokenStore } fails { SpotifyError } {
+    get<User>(mut s, "/me", [])?
+}
+
+/// Needs `user-top-read`.
+pub fn Spotify.top_tracks(mut s: Spotify, range: TimeRange, limit: u32 = 20, offset: u32 = 0) -> Page<Track> needs { http.Client, std.sys.Clock, TokenStore } fails { SpotifyError } {
+    get<Page<Track>>(mut s, "/me/top/tracks", [("time_range", range.as_str()), ("limit", "$limit"), ("offset", "$offset")])?
+}
+
+/// Needs `user-top-read`.
+pub fn Spotify.top_artists(mut s: Spotify, range: TimeRange, limit: u32 = 20, offset: u32 = 0) -> Page<Artist> needs { http.Client, std.sys.Clock, TokenStore } fails { SpotifyError } {
+    get<Page<Artist>>(mut s, "/me/top/artists", [("time_range", range.as_str()), ("limit", "$limit"), ("offset", "$offset")])?
+}
+
+@derive(std.Json)
+priv struct FollowedReply { artists: Page<Artist> }
+
+/// `after` is the last artist ID of the page before, or `""`. Needs `user-follow-read`.
+pub fn Spotify.followed_artists(mut s: Spotify, after: str = "", limit: u32 = 20) -> Page<Artist> needs { http.Client, std.sys.Clock, TokenStore } fails { SpotifyError } {
+    get<FollowedReply>(mut s, "/me/following", [("type", "artist"), ("after", after.clone()), ("limit", "$limit")])?.artists
+}
+
+/// Needs `user-library-read`, like the other `saved_*` calls.
+pub fn Spotify.saved_tracks(mut s: Spotify, limit: u32 = 20, offset: u32 = 0) -> Page<SavedTrack> needs { http.Client, std.sys.Clock, TokenStore } fails { SpotifyError } {
+    get<Page<SavedTrack>>(mut s, "/me/tracks", [("limit", "$limit"), ("offset", "$offset")])?
+}
+
+pub fn Spotify.saved_albums(mut s: Spotify, limit: u32 = 20, offset: u32 = 0) -> Page<SavedAlbum> needs { http.Client, std.sys.Clock, TokenStore } fails { SpotifyError } {
+    get<Page<SavedAlbum>>(mut s, "/me/albums", [("limit", "$limit"), ("offset", "$offset")])?
+}
+
+pub fn Spotify.saved_podcasts(mut s: Spotify, limit: u32 = 20, offset: u32 = 0) -> Page<SavedShow> needs { http.Client, std.sys.Clock, TokenStore } fails { SpotifyError } {
+    get<Page<SavedShow>>(mut s, "/me/shows", [("limit", "$limit"), ("offset", "$offset")])?
+}
+
+pub fn Spotify.saved_episodes(mut s: Spotify, limit: u32 = 20, offset: u32 = 0) -> Page<SavedEpisode> needs { http.Client, std.sys.Clock, TokenStore } fails { SpotifyError } {
+    get<Page<SavedEpisode>>(mut s, "/me/episodes", [("limit", "$limit"), ("offset", "$offset")])?
+}
+
+priv fn library_path(base: str, ids: [Id]) -> str fails { SpotifyError } {
+    check_count(ids.len(), 40)?
+    with_query(base, [("uris", std.text.join([i.uri() for i in ids], ","))])
+}
+
+/// Saves up to 40 tracks, albums, episodes or podcasts, and follows artists, users or playlists.
+/// Needs the `modify` scope of each kind.
+pub fn Spotify.library_add(mut s: Spotify, ids: [Id]) needs { http.Client, std.sys.Clock, TokenStore } fails { SpotifyError } {
+    let _ = send(mut s, .Put, library_path("/me/library", ids)?, .None)?
+}
+
+/// The reverse of `Spotify.library_add`.
+pub fn Spotify.library_remove(mut s: Spotify, ids: [Id]) needs { http.Client, std.sys.Clock, TokenStore } fails { SpotifyError } {
+    let _ = send(mut s, .Delete, library_path("/me/library", ids)?, .None)?
+}
+
+/// Whether each of `ids` is saved or followed, in order.
+pub fn Spotify.library_contains(mut s: Spotify, ids: [Id]) -> Vec<bool> needs { http.Client, std.sys.Clock, TokenStore } fails { SpotifyError } {
+    decode<Vec<bool>>(send(mut s, .Get, library_path("/me/library/contains", ids)?, .None)?)?
+}
+
+/// The user's own and followed playlists. Private ones need `playlist-read-private`.
+pub fn Spotify.my_playlists(mut s: Spotify, limit: u32 = 20, offset: u32 = 0) -> Page<Playlist> needs { http.Client, std.sys.Clock, TokenStore } fails { SpotifyError } {
+    get<Page<Playlist>>(mut s, "/me/playlists", [("limit", "$limit"), ("offset", "$offset")])?
+}
+
+/// Settings for a new playlist, or changes to one. What is `.None` stays as it is.
+@derive(std.Json, Eq, Show)
+pub struct PlaylistDetails {
+    @std.Json(omit_empty: true)
+    pub name: Option<str> = .None
+    @std.Json(omit_empty: true)
+    pub description: Option<str> = .None
+    @std.Json(omit_empty: true)
+    pub public: Option<bool> = .None
+    @std.Json(omit_empty: true)
+    pub collaborative: Option<bool> = .None
+}
+
+/// Playlist changes need `playlist-modify-public` or `playlist-modify-private`.
+pub fn Spotify.create_playlist(mut s: Spotify, details: PlaylistDetails) -> Playlist needs { http.Client, std.sys.Clock, TokenStore } fails { SpotifyError } {
+    if details.name is .None { fail SpotifyError.Invalid { detail: "a new playlist needs a name" } }
+    decode<Playlist>(send(mut s, .Post, "/me/playlists", .Some(std.json.encode(details)))?)?
+}
+
+pub fn Spotify.change_playlist(mut s: Spotify, id: Id, details: PlaylistDetails) needs { http.Client, std.sys.Clock, TokenStore } fails { SpotifyError } {
+    let _ = send(mut s, .Put, "/playlists/${expect_kind(id, .Playlist)?}", .Some(std.json.encode(details)))?
+}
+
+@derive(std.Json)
+priv struct SnapshotReply { snapshot_id: str }
+
+@derive(std.Json)
+priv struct AddItemsBody {
+    uris: Vec<str>
+    @std.Json(omit_empty: true)
+    position: Option<u32>
+}
+
+@derive(std.Json)
+priv struct UriObject { uri: str }
+
+@derive(std.Json)
+priv struct RemoveItemsBody {
+    items: Vec<UriObject>
+    @std.Json(omit_empty: true)
+    snapshot_id: Option<str>
+}
+
+@derive(std.Json)
+priv struct ReorderBody {
+    range_start: u32
+    insert_before: u32
+    range_length: u32
+    @std.Json(omit_empty: true)
+    snapshot_id: Option<str>
+}
+
+priv fn playable_uris(items: [Id]) -> Vec<str> fails { SpotifyError } {
+    let out: Vec<str> = []
+    for i in items { out.push(expect_playable(i)?) }
+    out
+}
+
+/// Adds up to 100 tracks or episodes at `position`, or at the end. Answers the new snapshot ID.
+pub fn Spotify.playlist_add(mut s: Spotify, id: Id, items: [Id], position: Option<u32> = .None) -> str needs { http.Client, std.sys.Clock, TokenStore } fails { SpotifyError } {
+    check_count(items.len(), 100)?
+    let body = std.json.encode(AddItemsBody { uris: playable_uris(items)?, position })
+    decode<SnapshotReply>(send(mut s, .Post, "/playlists/${expect_kind(id, .Playlist)?}/items", .Some(body))?)?.snapshot_id
+}
+
+/// Removes every occurrence of up to 100 tracks or episodes. Answers the new snapshot ID.
+pub fn Spotify.playlist_remove(mut s: Spotify, id: Id, items: [Id], snapshot_id: Option<str> = .None) -> str needs { http.Client, std.sys.Clock, TokenStore } fails { SpotifyError } {
+    check_count(items.len(), 100)?
+    let objects = [UriObject { uri: u.clone() } for u in playable_uris(items)?]
+    let body = std.json.encode(RemoveItemsBody { items: objects, snapshot_id: snapshot_id.clone() })
+    decode<SnapshotReply>(send(mut s, .Delete, "/playlists/${expect_kind(id, .Playlist)?}/items", .Some(body))?)?.snapshot_id
+}
+
+@derive(std.Json)
+priv struct ReplaceItemsBody { uris: Vec<str> }
+
+/// Replaces everything in the playlist with up to 100 items; with none, it empties the playlist.
+pub fn Spotify.playlist_replace(mut s: Spotify, id: Id, items: [Id]) -> str needs { http.Client, std.sys.Clock, TokenStore } fails { SpotifyError } {
+    if items.len() > 100 { check_count(items.len(), 100)? }
+    let body = std.json.encode(ReplaceItemsBody { uris: playable_uris(items)? })
+    decode<SnapshotReply>(send(mut s, .Put, "/playlists/${expect_kind(id, .Playlist)?}/items", .Some(body))?)?.snapshot_id
+}
+
+/// Moves `range_length` items from `range_start` to before `insert_before`.
+pub fn Spotify.playlist_reorder(mut s: Spotify, id: Id, range_start: u32, insert_before: u32, range_length: u32 = 1, snapshot_id: Option<str> = .None) -> str needs { http.Client, std.sys.Clock, TokenStore } fails { SpotifyError } {
+    let body = std.json.encode(ReorderBody { range_start, insert_before, range_length, snapshot_id: snapshot_id.clone() })
+    decode<SnapshotReply>(send(mut s, .Put, "/playlists/${expect_kind(id, .Playlist)?}/items", .Some(body))?)?.snapshot_id
+}

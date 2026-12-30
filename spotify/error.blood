@@ -1,0 +1,44 @@
+namespace spotify
+
+/// Everything a call to Spotify can fail with. No variant carries a token, an authorization code
+/// or a client secret, so an error is safe to log.
+@derive(Eq, Show)
+pub enum SpotifyError {
+    /// The request never got an HTTP answer.
+    Transport { detail: str, retryable: bool }
+    /// The Web API answered with an error status.
+    Api { status: u16, message: str, reason: str }
+    /// HTTP 429. `retry_after_s` is Spotify's `Retry-After`, when it sent one.
+    RateLimited { retry_after_s: Option<u64>, reason: str }
+    /// The accounts service refused a token request, for example with `invalid_grant`.
+    Auth { status: u16, code: str, description: str }
+    /// There is no usable token: the user has to log in.
+    NotAuthenticated
+    /// Spotify answered with JSON this client doesn't understand.
+    Decode { detail: str }
+    /// The caller passed something that can't be sent.
+    Invalid { detail: str }
+}
+
+/// Whether the same call may succeed later without anyone changing anything.
+pub fn SpotifyError.is_retryable(e: SpotifyError) -> bool {
+    match e {
+        .Transport { retryable, .. } => retryable
+        .RateLimited { .. } => true
+        .Api { status, .. } => status == 408 || status >= 500
+        .Auth { status, .. } => status == 408 || status == 429 || status >= 500
+        // A truncated or proxy-mangled body is usually gone on the next request.
+        .Decode { .. } => true
+        _ => false
+    }
+}
+
+/// Whether the saved login is dead, so that only a new login helps.
+pub fn SpotifyError.needs_login(e: SpotifyError) -> bool {
+    match e {
+        .NotAuthenticated => true
+        .Auth { code, .. } => code == "invalid_grant"
+        .Api { status, .. } => status == 401
+        _ => false
+    }
+}

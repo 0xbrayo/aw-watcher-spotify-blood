@@ -1,0 +1,66 @@
+namespace spotify
+
+/// Refresh this long before the token really expires, so it can't run out on the way.
+priv const EXPIRY_LEEWAY_S: i64 = 60
+
+/// An access token, with the refresh token that renews it. It has no `Show`, so it can't end up in
+/// a log by accident.
+@derive(std.Json, Eq)
+pub struct Token {
+    pub access_token: str
+    @std.Json(omit_empty: true)
+    pub refresh_token: Option<str> = .None
+    /// Space-separated granted scopes.
+    pub scope: str = ""
+    /// Unix seconds.
+    pub expires_at: i64
+}
+
+pub fn Token.is_expired(t: Token, now_s: i64) -> bool { now_s + EXPIRY_LEEWAY_S >= t.expires_at }
+
+/// Why a token couldn't be kept.
+@derive(Eq, Show)
+pub struct StoreError { pub detail: str }
+
+/// Where tokens are kept between runs.
+pub service TokenStore {
+    /// The saved token, or `.None` when there is none, or none that can be read.
+    fn load() -> Option<Token>
+    fn save(token: Token) fails { StoreError }
+    fn clear() fails { StoreError }
+}
+
+/// Keeps nothing: the token lives as long as the `Spotify` value.
+pub layer TokenStore.Discard: TokenStore {
+    fn load() -> Option<Token> { .None }
+    fn save(_token: Token) {}
+    fn clear() {}
+}
+
+/// Keeps the token in a file only its owner can read. Writes are atomic: Spotify may replace the
+/// refresh token at any refresh, and half a file would cost the user their login.
+pub layer TokenStore.File(path: str): TokenStore needs { std.sys.Fs } {
+    fn load() -> Option<Token> {
+        let raw = std.sys.Fs.read_text(path) catch {
+            std.sys.IoError { .. } => return .None
+            std.Malformed { .. } => return .None
+        }
+        let token = std.json.decode<Token>(raw) catch { std.json.Bad { .. } => return .None }
+        .Some(token)
+    }
+
+    fn save(token: Token) fails { StoreError } {
+        let dir = std.path.parent(path) ?? ""
+        if !dir.is_empty() {
+            std.sys.Fs.make_dir_all(dir) catch { e => fail StoreError { detail: "$dir: ${e.kind.message()}" } }
+        }
+        std.sys.Fs.write(path, std.bytes.of_str(std.json.encode(token))) catch {
+            e => fail StoreError { detail: "$path: ${e.kind.message()}" }
+        }
+    }
+
+    fn clear() fails { StoreError } {
+        // `remove_tree` treats a path that is already gone as done.
+        std.sys.Fs.remove_tree(path) catch { e => fail StoreError { detail: "$path: ${e.kind.message()}" } }
+    }
+}

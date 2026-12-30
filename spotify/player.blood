@@ -1,0 +1,139 @@
+namespace spotify
+
+// The current user's player. Reading needs `user-read-playback-state` unless it says otherwise.
+// Everything that changes playback needs `user-modify-playback-state` and Spotify Premium.
+// `device_id` is `""` for the active device.
+
+@derive(Copy, Eq, Show)
+pub enum RepeatMode { Off, Track, Context }
+
+pub fn RepeatMode.as_str(m: RepeatMode) -> str {
+    match m {
+        .Off => "off"
+        .Track => "track"
+        .Context => "context"
+    }
+}
+
+/// What is playing now, or `.None` when nothing is. Needs only `user-read-currently-playing`.
+pub fn Spotify.currently_playing(mut s: Spotify, market: str = "") -> Option<CurrentlyPlaying> needs { http.Client, std.sys.Clock, TokenStore } fails { SpotifyError } {
+    let path = with_query("/me/player/currently-playing", [("additional_types", "track,episode"), ("market", market.clone())])
+    let resp = send(mut s, .Get, path, .None)?
+    if resp.status == 204 || resp.bytes().len == 0 { return .None }
+    .Some(decode<CurrentlyPlaying>(resp)?)
+}
+
+/// The whole player state, or `.None` when no device is active.
+pub fn Spotify.playback(mut s: Spotify, market: str = "") -> Option<PlaybackState> needs { http.Client, std.sys.Clock, TokenStore } fails { SpotifyError } {
+    let path = with_query("/me/player", [("additional_types", "track,episode"), ("market", market.clone())])
+    let resp = send(mut s, .Get, path, .None)?
+    if resp.status == 204 || resp.bytes().len == 0 { return .None }
+    .Some(decode<PlaybackState>(resp)?)
+}
+
+@derive(std.Json)
+priv struct DevicesReply { devices: Vec<Device> }
+
+pub fn Spotify.devices(mut s: Spotify) -> Vec<Device> needs { http.Client, std.sys.Clock, TokenStore } fails { SpotifyError } {
+    get<DevicesReply>(mut s, "/me/player/devices", [])?.devices
+}
+
+pub fn Spotify.queue(mut s: Spotify) -> Queue needs { http.Client, std.sys.Clock, TokenStore } fails { SpotifyError } {
+    get<Queue>(mut s, "/me/player/queue", [])?
+}
+
+/// Where a page of `Spotify.recently_played` starts, in Unix milliseconds.
+@derive(Copy, Eq, Show)
+pub enum HistoryFrom { Latest, After { ms: u64 }, Before { ms: u64 } }
+
+/// Up to 50 tracks that were played, newest first; no podcasts. Needs `user-read-recently-played`.
+pub fn Spotify.recently_played(mut s: Spotify, start: HistoryFrom = .Latest, limit: u32 = 20) -> Page<PlayHistory> needs { http.Client, std.sys.Clock, TokenStore } fails { SpotifyError } {
+    let query: Vec<(str, str)> = [("limit", "$limit")]
+    match start {
+        .Latest => {}
+        .After { ms } => query.push(("after", "$ms"))
+        .Before { ms } => query.push(("before", "$ms"))
+    }
+    get<Page<PlayHistory>>(mut s, "/me/player/recently-played", query)?
+}
+
+priv fn command(mut s: Spotify, method: http.Method, path: str, query: [(str, str)], body: Option<str>) needs { http.Client, std.sys.Clock, TokenStore } fails { SpotifyError } {
+    let _ = send(mut s, method, with_query(path, query), body)?
+}
+
+@derive(std.Json)
+priv struct TransferBody { device_ids: Vec<str>, play: bool }
+
+/// Moves playback to another device, and starts it there when `play` is set.
+pub fn Spotify.transfer(mut s: Spotify, device_id: str, play: bool = false) needs { http.Client, std.sys.Clock, TokenStore } fails { SpotifyError } {
+    command(mut s, .Put, "/me/player", [], .Some(std.json.encode(TransferBody { device_ids: [device_id.clone()], play })))?
+}
+
+pub fn Spotify.resume(mut s: Spotify, device_id: str = "") needs { http.Client, std.sys.Clock, TokenStore } fails { SpotifyError } {
+    command(mut s, .Put, "/me/player/play", [("device_id", device_id.clone())], .None)?
+}
+
+@derive(std.Json, Copy)
+priv struct OffsetBody { position: u32 }
+
+@derive(std.Json)
+priv struct PlayContextBody {
+    context_uri: str
+    @std.Json(omit_empty: true)
+    offset: Option<OffsetBody>
+    position_ms: u64
+}
+
+@derive(std.Json)
+priv struct PlayItemsBody { uris: Vec<str>, position_ms: u64 }
+
+/// Plays an album, artist, playlist or podcast, from its item number `offset` if given.
+pub fn Spotify.play_context(mut s: Spotify, context: Id, offset: Option<u32> = .None, position_ms: u64 = 0, device_id: str = "") needs { http.Client, std.sys.Clock, TokenStore } fails { SpotifyError } {
+    if !(context.kind() is .Album | .Artist | .Playlist | .Show) {
+        fail SpotifyError.Invalid { detail: "${context.uri()} is not something to play from" }
+    }
+    let start: Option<OffsetBody> = if offset is .Some(n) { .Some(OffsetBody { position: n }) } else { .None }
+    let body = PlayContextBody { context_uri: context.uri(), offset: start, position_ms }
+    command(mut s, .Put, "/me/player/play", [("device_id", device_id.clone())], .Some(std.json.encode(body)))?
+}
+
+/// Plays these tracks or episodes, starting `position_ms` into the first.
+pub fn Spotify.play_items(mut s: Spotify, items: [Id], position_ms: u64 = 0, device_id: str = "") needs { http.Client, std.sys.Clock, TokenStore } fails { SpotifyError } {
+    if items.len() == 0 { fail SpotifyError.Invalid { detail: "nothing to play" } }
+    let body = PlayItemsBody { uris: playable_uris(items)?, position_ms }
+    command(mut s, .Put, "/me/player/play", [("device_id", device_id.clone())], .Some(std.json.encode(body)))?
+}
+
+pub fn Spotify.pause(mut s: Spotify, device_id: str = "") needs { http.Client, std.sys.Clock, TokenStore } fails { SpotifyError } {
+    command(mut s, .Put, "/me/player/pause", [("device_id", device_id.clone())], .None)?
+}
+
+pub fn Spotify.skip_next(mut s: Spotify, device_id: str = "") needs { http.Client, std.sys.Clock, TokenStore } fails { SpotifyError } {
+    command(mut s, .Post, "/me/player/next", [("device_id", device_id.clone())], .None)?
+}
+
+pub fn Spotify.skip_previous(mut s: Spotify, device_id: str = "") needs { http.Client, std.sys.Clock, TokenStore } fails { SpotifyError } {
+    command(mut s, .Post, "/me/player/previous", [("device_id", device_id.clone())], .None)?
+}
+
+pub fn Spotify.seek(mut s: Spotify, position_ms: u64, device_id: str = "") needs { http.Client, std.sys.Clock, TokenStore } fails { SpotifyError } {
+    command(mut s, .Put, "/me/player/seek", [("position_ms", "$position_ms"), ("device_id", device_id.clone())], .None)?
+}
+
+pub fn Spotify.set_repeat(mut s: Spotify, mode: RepeatMode, device_id: str = "") needs { http.Client, std.sys.Clock, TokenStore } fails { SpotifyError } {
+    command(mut s, .Put, "/me/player/repeat", [("state", mode.as_str()), ("device_id", device_id.clone())], .None)?
+}
+
+pub fn Spotify.set_shuffle(mut s: Spotify, on: bool, device_id: str = "") needs { http.Client, std.sys.Clock, TokenStore } fails { SpotifyError } {
+    command(mut s, .Put, "/me/player/shuffle", [("state", "$on"), ("device_id", device_id.clone())], .None)?
+}
+
+pub fn Spotify.set_volume(mut s: Spotify, percent: u32, device_id: str = "") needs { http.Client, std.sys.Clock, TokenStore } fails { SpotifyError } {
+    if percent > 100 { fail SpotifyError.Invalid { detail: "volume must be 0 to 100, got $percent" } }
+    command(mut s, .Put, "/me/player/volume", [("volume_percent", "$percent"), ("device_id", device_id.clone())], .None)?
+}
+
+/// Adds one track or episode to the end of the queue.
+pub fn Spotify.enqueue(mut s: Spotify, item: Id, device_id: str = "") needs { http.Client, std.sys.Clock, TokenStore } fails { SpotifyError } {
+    command(mut s, .Post, "/me/player/queue", [("uri", expect_playable(item)?), ("device_id", device_id.clone())], .None)?
+}

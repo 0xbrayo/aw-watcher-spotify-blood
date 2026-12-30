@@ -1,0 +1,360 @@
+namespace spotify
+
+pub const API_BASE: str = "https://api.spotify.com/v1"
+pub const AUTH_BASE: str = "https://accounts.spotify.com"
+
+/// How the client gets its tokens.
+@derive(Copy, Eq, Show)
+pub enum Flow {
+    /// The app itself, without a user: catalog endpoints only.
+    ClientCredentials
+    /// A user, through an app that can keep a secret (a server).
+    AuthCode
+    /// A user, through an app that can't keep a secret (desktop, mobile).
+    AuthCodePkce
+}
+
+/// A Spotify Web API client. Methods that send a request take it as `mut`, because they renew the
+/// access token when it runs out.
+///
+/// It has no `Show`: it holds the client secret and the tokens.
+pub struct Spotify {
+    priv flow: Flow
+    priv client_id: str
+    priv client_secret: str
+    priv redirect_uri: str
+    priv scopes: Vec<str>
+    priv api_base: str
+    priv auth_base: str
+    priv timeout_ms: u64
+    priv token: Option<Token>
+    priv store_read: bool
+    priv store_error: Option<StoreError>
+}
+
+priv fn new_client(flow: Flow, client_id: str, client_secret: str, redirect_uri: str, scopes: [str]) -> Spotify {
+    Spotify {
+        flow
+        client_id: client_id.clone()
+        client_secret: client_secret.clone()
+        redirect_uri: redirect_uri.clone()
+        scopes: scopes.to_vec()
+        api_base: API_BASE
+        auth_base: AUTH_BASE
+        timeout_ms: 30_000
+        token: .None
+        store_read: false
+        store_error: .None
+    }
+}
+
+/// A client for the catalog, without a user.
+pub fn Spotify.client_credentials(client_id: str, client_secret: str) -> Spotify {
+    new_client(.ClientCredentials, client_id, client_secret, "", [])
+}
+
+/// A client that acts for a user, for apps that can keep `client_secret` secret.
+pub fn Spotify.auth_code(client_id: str, client_secret: str, redirect_uri: str, scopes: [str]) -> Spotify {
+    new_client(.AuthCode, client_id, client_secret, redirect_uri, scopes)
+}
+
+/// A client that acts for a user and needs no secret. The right one for programs people install.
+pub fn Spotify.pkce(client_id: str, redirect_uri: str, scopes: [str]) -> Spotify {
+    new_client(.AuthCodePkce, client_id, "", redirect_uri, scopes)
+}
+
+/// Whether `url` may carry a token: HTTPS, or this machine.
+priv fn is_safe_base(url: str) -> bool {
+    if url.starts_with("https://") { return true }
+    for host in ["http://127.0.0.1", "http://[::1]"] {
+        if url == host || url.starts_with("$host:") || url.starts_with("$host/") {
+            // `http://127.0.0.1:x@evil.example` is a login for `evil.example`.
+            return !url.contains("@")
+        }
+    }
+    false
+}
+
+/// Talks to other servers than Spotify's, such as a mock. Cleartext is only allowed on loopback.
+pub fn Spotify.with_base_urls(move s: Spotify, api_base: str, auth_base: str) -> Spotify fails { SpotifyError } {
+    for url in [api_base.clone(), auth_base.clone()] {
+        if !is_safe_base(url) {
+            fail SpotifyError.Invalid { detail: "'$url' must be https, or http on 127.0.0.1" }
+        }
+    }
+    s.api_base = api_base.clone()
+    s.auth_base = auth_base.clone()
+    s
+}
+
+pub fn Spotify.with_timeout_ms(move s: Spotify, ms: u64) -> Spotify {
+    s.timeout_ms = ms
+    s
+}
+
+/// Starts from a token you kept yourself.
+pub fn Spotify.with_token(move s: Spotify, token: Token) -> Spotify {
+    s.token = .Some(token.clone())
+    s.store_read = true
+    s
+}
+
+/// The current token, to keep it yourself.
+pub fn Spotify.token(s: Spotify) -> Option<Token> { s.token.clone() }
+
+/// Why the last new token couldn't be saved, if it couldn't. The client goes on with the token it
+/// has in memory, but the next run may need a new login.
+pub fn Spotify.take_store_error(mut s: Spotify) -> Option<StoreError> {
+    std.mem.replace(mut s.store_error, .None)
+}
+
+priv fn now_s() -> i64 needs { std.sys.Clock } { std.time.wall_ns() / 1_000_000_000 }
+
+priv fn map_transport(e: http.ClientError) -> SpotifyError {
+    let detail = e.describe()
+    let retryable = match e {
+        .Request { kind, .. } => {
+            // A certificate or DNS failure is often a captive portal or a laptop waking up.
+            match kind {
+                .Connect { .. } | .Dns { .. } | .Tls { .. } | .Timeout { .. } => true
+                .Transport { .. } | .BodyRead { .. } => true
+                _ => false
+            }
+        }
+        .Response { .. } => false
+    }
+    SpotifyError.Transport { detail, retryable }
+}
+
+priv fn execute(s: Spotify, move req: http.ClientRequest) -> http.ClientResponse needs { http.Client } fails { SpotifyError } {
+    let timed = req.with_timeout(http.ClientTimeout {
+        connect_ms: s.timeout_ms
+        headers_ms: s.timeout_ms
+        total_ms: s.timeout_ms
+        idle_ms: s.timeout_ms
+    })
+    http.Client.execute(timed) catch { e => fail map_transport(e) }
+}
+
+priv fn retry_after(resp: http.ClientResponse) -> Option<u64> {
+    let .Some(text) = resp.header("retry-after") else { return .None }
+    let n = std.num.parse_u64(text.trim()) catch {
+        std.Malformed { .. } => return .None
+        std.Overflow { .. } => return .None
+    }
+    .Some(n)
+}
+
+// Tokens
+
+@derive(std.Json)
+priv struct TokenReply {
+    access_token: str
+    expires_in: i64
+    refresh_token: Option<str>
+    scope: Option<str>
+}
+
+@derive(std.Json)
+priv struct AuthErrorReply {
+    error: str = ""
+    error_description: str = ""
+}
+
+/// Posts a form to the token endpoint and keeps the token it answers.
+priv fn request_token(
+    mut s: Spotify,
+    form: [(str, str)],
+) needs { http.Client, std.sys.Clock, TokenStore } fails { SpotifyError } {
+    let encoded = std.text.join(["${encode(pair.0)}=${encode(pair.1)}" for pair in form], "&")
+    let req = http.ClientRequest.post("${s.auth_base}/api/token").with_text_body(encoded)
+    let typed = req.with_header("Content-Type", "application/x-www-form-urlencoded") catch {
+        _e => fail SpotifyError.Invalid { detail: "token request header" }
+    }
+    if !(s.flow is .AuthCodePkce) {
+        let pair = std.enc.base64_str(std.bytes.of_str("${s.client_id}:${s.client_secret}"), .Standard)
+        typed = typed.with_header("Authorization", "Basic $pair") catch {
+            _e => fail SpotifyError.Invalid { detail: "client ID or secret holds characters that can't be sent" }
+        }
+    }
+    let resp = execute(s, move typed)?
+    if resp.status != 200 {
+        let err = std.json.decode_bytes<AuthErrorReply>(resp.bytes()) catch {
+            std.json.Bad { .. } => AuthErrorReply {}
+        }
+        if resp.status == 429 {
+            fail SpotifyError.RateLimited { retry_after_s: retry_after(resp), reason: err.error.clone() }
+        }
+        fail SpotifyError.Auth { status: resp.status, code: err.error.clone(), description: err.error_description.clone() }
+    }
+    // The parse error isn't passed on: it could quote the token.
+    let reply = std.json.decode_bytes<TokenReply>(resp.bytes()) catch {
+        std.json.Bad { .. } => fail SpotifyError.Decode { detail: "token response" }
+    }
+    // A refresh usually answers no new refresh token, and then the old one stays valid.
+    let old_refresh: Option<str> = .None
+    let old_scope = ""
+    if s.token is .Some(old) {
+        old_refresh = old.refresh_token.clone()
+        old_scope = old.scope.clone()
+    }
+    let refresh = if reply.refresh_token is .Some(r) { Option.Some(r.clone()) } else { old_refresh }
+    let token = Token {
+        access_token: reply.access_token.clone()
+        refresh_token: refresh
+        scope: reply.scope ?? old_scope
+        expires_at: now_s() + reply.expires_in
+    }
+    s.store_read = true
+    s.store_error = (try TokenStore.save(token)).err()
+    s.token = .Some(token)
+}
+
+/// Forgets the token here and in the store, so the next login starts afresh.
+pub fn Spotify.forget_token(mut s: Spotify) needs { TokenStore } {
+    s.token = .None
+    s.store_read = true
+    s.store_error = (try TokenStore.clear()).err()
+}
+
+/// Gets a new access token now. When Spotify says that the login itself is dead
+/// (`invalid_grant`), the token is forgotten as well.
+pub fn Spotify.refresh(mut s: Spotify) needs { http.Client, std.sys.Clock, TokenStore } fails { SpotifyError } {
+    if s.flow is .ClientCredentials {
+        request_token(mut s, [("grant_type", "client_credentials")])?
+        return
+    }
+    let refresh_token = ""
+    if s.token is .Some(t) { refresh_token = t.refresh_token.clone() ?? "" }
+    if refresh_token.is_empty() { fail SpotifyError.NotAuthenticated }
+    let form: Vec<(str, str)> = [("grant_type", "refresh_token"), ("refresh_token", refresh_token)]
+    if s.flow is .AuthCodePkce { form.push(("client_id", s.client_id.clone())) }
+    request_token(mut s, form) catch {
+        e => {
+            if e.needs_login() { s.forget_token() }
+            fail e
+        }
+    }
+}
+
+priv fn load_token(mut s: Spotify) needs { TokenStore } {
+    if s.store_read { return }
+    s.store_read = true
+    if TokenStore.load() is .Some(t) {
+        // A token without a scope we now ask for would only fail later, with a 403.
+        if s.flow is .ClientCredentials || covers_scopes(t.scope, s.scopes) {
+            s.token = .Some(t)
+        }
+    }
+}
+
+/// Whether there is a login to work with, now or after a refresh. Sends nothing.
+pub fn Spotify.is_logged_in(mut s: Spotify) -> bool needs { std.sys.Clock, TokenStore } {
+    if s.flow is .ClientCredentials { return true }
+    load_token(mut s)
+    if s.token is .Some(t) {
+        t.refresh_token.is_some() || !t.is_expired(now_s())
+    } else {
+        false
+    }
+}
+
+priv fn access_token(mut s: Spotify) -> str needs { http.Client, std.sys.Clock, TokenStore } fails { SpotifyError } {
+    load_token(mut s)
+    let stale = if s.token is .Some(t) { t.is_expired(now_s()) } else { true }
+    if stale { s.refresh()? }
+    let .Some(t) = s.token else { fail SpotifyError.NotAuthenticated }
+    t.access_token.clone()
+}
+
+// Requests
+
+@derive(std.Json)
+priv struct ApiErrorBody {
+    message: str = ""
+    reason: str = ""
+}
+
+@derive(std.Json)
+priv struct ApiErrorReply { error: ApiErrorBody }
+
+priv fn api_error(resp: http.ClientResponse) -> SpotifyError {
+    let reply = std.json.decode_bytes<ApiErrorReply>(resp.bytes()) catch {
+        std.json.Bad { .. } => ApiErrorReply { error: ApiErrorBody {} }
+    }
+    if resp.status == 429 {
+        return SpotifyError.RateLimited { retry_after_s: retry_after(resp), reason: reply.error.reason.clone() }
+    }
+    SpotifyError.Api {
+        status: resp.status
+        message: reply.error.message.clone()
+        reason: reply.error.reason.clone()
+    }
+}
+
+/// Sends one request to `path` (below the API base, with its query) and answers a 2xx response.
+/// A 401 gets one refresh and one more try.
+priv fn send(
+    mut s: Spotify,
+    method: http.Method,
+    path: str,
+    body: Option<str>,
+) -> http.ClientResponse needs { http.Client, std.sys.Clock, TokenStore } fails { SpotifyError } {
+    loop (retried: bool = false) {
+        let bearer = access_token(mut s)?
+        let req = http.ClientRequest.new(method, "${s.api_base}$path")
+        let filled = if body is .Some(json) { req.with_json_body(json) } else { req }
+        let ready = filled.with_bearer(bearer) catch {
+            _e => fail SpotifyError.Invalid { detail: "access token holds characters that can't be sent" }
+        }
+        let resp = execute(s, move ready)?
+        if resp.status >= 200 && resp.status <= 299 { return resp }
+        if resp.status != 401 || retried { fail api_error(resp) }
+        s.refresh()?
+        continue(true)
+    }
+}
+
+priv fn decode<T: std.Json>(resp: http.ClientResponse) -> T fails { SpotifyError } {
+    std.json.decode_bytes<T>(resp.bytes()) catch {
+        b => fail SpotifyError.Decode { detail: b.format() }
+    }
+}
+
+priv fn get<T: std.Json>(
+    mut s: Spotify,
+    path: str,
+    query: [(str, str)],
+) -> T needs { http.Client, std.sys.Clock, TokenStore } fails { SpotifyError } {
+    decode<T>(send(mut s, .Get, with_query(path, query), .None)?)?
+}
+
+/// `path` with the pairs of `query` that have a value.
+priv fn with_query(path: str, query: [(str, str)]) -> str {
+    let out = path.clone()
+    let sep = "?"
+    for pair in query {
+        if !pair.1.is_empty() {
+            out.push(sep)
+            out.push(encode(pair.0))
+            out.push("=")
+            out.push(encode(pair.1))
+            sep = "&"
+        }
+    }
+    out
+}
+
+/// The page after `page`, or `.None` after the last one.
+pub fn Spotify.next_page<T: std.Json>(
+    mut s: Spotify,
+    page: Page<T>,
+) -> Option<Page<T>> needs { http.Client, std.sys.Clock, TokenStore } fails { SpotifyError } {
+    let .Some(url) = page.next else { return .None }
+    // The request carries the access token, so it only ever goes to the API itself.
+    if !url.starts_with("${s.api_base}/") {
+        fail SpotifyError.Invalid { detail: "next page is outside ${s.api_base}" }
+    }
+    let path = url[s.api_base.len()..url.len()]
+    .Some(decode<Page<T>>(send(mut s, .Get, path, .None)?)?)
+}
