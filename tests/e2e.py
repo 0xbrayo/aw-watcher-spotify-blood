@@ -10,6 +10,7 @@ import base64
 import hashlib
 import json
 import os
+import random
 import signal
 import socket
 import stat
@@ -33,10 +34,21 @@ LIMIT = 30  # seconds any single wait may take
 SCOPE = "user-read-currently-playing user-read-recently-played"
 
 
+# Below the range that systems hand out by themselves, so nothing takes a port between its choice and its use.
+PORTS = iter(random.sample(range(20000, 30000), 1000))
+PORTS_LOCK = threading.Lock()
+
+
 def free_port():
-    with socket.socket() as s:
-        s.bind(("127.0.0.1", 0))
-        return s.getsockname()[1]
+    with PORTS_LOCK:
+        for port in PORTS:
+            with socket.socket() as s:
+                try:
+                    s.bind(("127.0.0.1", port))
+                    return port
+                except OSError:
+                    pass
+    raise RuntimeError("no free port")
 
 
 def serve(handler, port):
