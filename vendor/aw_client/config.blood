@@ -29,10 +29,11 @@ pub struct ConfigError {
     pub detail: str
 }
 
-priv fn macos_config_root() -> Option<str> needs { std.sys.Env } {
+/// `~/Library/<folder>`, where ActivityWatch keeps its files on macOS.
+priv fn macos_library(folder: str) -> Option<str> needs { std.sys.Env } {
     let .Some(home) = std.sys.home_dir() else { return .None }
     let library = std.path.join(home, "Library")
-    .Some(std.path.join(library, "Application Support"))
+    .Some(std.path.join(library, folder))
 }
 
 /// Path of `aw-client.toml`, matching `aw-core` (`<config_dir>/activitywatch/aw-client/aw-client.toml`,
@@ -49,7 +50,7 @@ pub fn config_path() -> Option<str> needs { std.sys.Env } {
         let p3 = std.path.join(p2, "aw-client")
         return .Some(std.path.join(p3, "aw-client.toml"))
     }
-    let root_opt = if std.os.macos() { macos_config_root() } else { std.sys.config_dir() }
+    let root_opt = if std.os.macos() { macos_library("Application Support") } else { std.sys.config_dir() }
     let .Some(cfg_root) = root_opt else { return .None }
     let aw_dir = std.path.join(cfg_root, "activitywatch")
     let client_dir = std.path.join(aw_dir, "aw-client")

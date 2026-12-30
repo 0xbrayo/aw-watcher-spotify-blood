@@ -2,7 +2,7 @@
 
 - `spotify/`: a Spotify Web API client library, modelled on [rspotify](https://github.com/ramsayleung/rspotify).
 - `aw-watcher-spotify/`: an [ActivityWatch](https://activitywatch.net) watcher that records what you play, built on it.
-- `vendor/aw_client/`: a copy of `lib/` from `aw-client-blood`. Only a test differs, so that it also passes on Windows.
+- `vendor/aw_client/`: a copy of `lib/` from `aw-client-blood`.
 
 Built with [Blood](https://github.com/anomalyco/blood) 0.0.28 (`blood toolchain install 0.0.28`; `workspace.blood` pins it,
 so your default version can stay as it is). The first build downloads a prebuilt AWS-LC, checked against a pinned hash.

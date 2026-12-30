@@ -57,17 +57,25 @@ pub fn SingleInstance.acquire_in(
     SingleInstance { fd, lock_path }
 }
 
-/// Acquire the default ActivityWatch client lock under `<cache_dir>/activitywatch/client_locks`.
+/// The folder `aw-client-rust` keeps its locks in, `<cache_dir>/activitywatch/client_locks`, so that
+/// watchers in either language notice each other. `<cache_dir>` is `~/Library/Caches` on macOS, where
+/// `std.sys.cache_dir()` would return `~/.cache`. `aw-client-python` uses the same folder, except on
+/// Windows.
+pub fn default_lock_dir() -> Option<str> needs { std.sys.Env } {
+    let on_mac = std.os.macos() && !std.sys.host_is_windows()
+    let root_opt = if on_mac { macos_library("Caches") } else { std.sys.cache_dir() }
+    let .Some(root) = root_opt else { return .None }
+    let aw_cache = std.path.join(root, "activitywatch")
+    .Some(std.path.join(aw_cache, "client_locks"))
+}
+
+/// Acquire the default ActivityWatch client lock in `default_lock_dir()`.
 pub fn SingleInstance.acquire(
     client_name: str,
     host: str,
     port: u16,
 ) -> SingleInstance needs { std.sys.Env, std.sys.Fs } fails { LockError } {
-    let .Some(cache_root) = std.sys.cache_dir() else {
-        fail LockError.NoCacheDir
-    }
-    let aw_cache = std.path.join(cache_root, "activitywatch")
-    let lock_dir = std.path.join(aw_cache, "client_locks")
+    let .Some(lock_dir) = default_lock_dir() else { fail LockError.NoCacheDir }
     SingleInstance.acquire_in(lock_dir, client_name, host, port)?
 }
 
