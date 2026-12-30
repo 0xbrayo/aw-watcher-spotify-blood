@@ -1,0 +1,154 @@
+namespace aw_watcher_spotify
+
+/// Without a poll for this long, something may have played unseen: the computer slept, say.
+pub const BACKFILL_GAP_MS: u64 = 600_000
+priv const BACKFILL_RETRY_MS: u64 = 60_000
+/// Leftovers shorter than this are rounding, not listening.
+priv const MIN_PIECE_NS: i64 = 5_000_000_000
+priv const NS_PER_S: i64 = 1_000_000_000
+
+/// A stretch of time, in nanoseconds since 1970.
+@derive(Copy, Eq, Show)
+pub struct Span { pub start: i64, pub stop: i64 }
+
+pub fn Span.overlaps(a: Span, b: Span) -> bool { a.start < b.stop && b.start < a.stop }
+
+/// Something that played, and when.
+@derive(Eq, Show)
+pub struct Play { pub data: PlayingData, pub span: Span }
+
+/// A stretch to fill in once Spotify and ActivityWatch both answer.
+@derive(Copy, Eq, Show)
+pub struct Backfill {
+    /// `.None` starts at the end of the last recorded event.
+    pub start: Option<i64>
+    /// Also reach back this far, whatever was recorded since.
+    pub sync_ns: i64
+    pub stop: i64
+    pub not_before: i64
+}
+
+/// What to fill in when the watcher starts at `now`.
+pub fn Backfill.at_start(now: std.time.Timestamp, sync_ns: Option<i64>) -> Backfill {
+    Backfill { start: .None, sync_ns: sync_ns ?? 0, stop: now.ns, not_before: now.ns }
+}
+
+/// What to fill in after no poll came through between `last` and `now`.
+pub fn Backfill.for_gap(last: std.time.Timestamp, now: std.time.Timestamp) -> Backfill {
+    Backfill { start: .Some(last.ns), sync_ns: 0, stop: now.ns, not_before: now.ns }
+}
+
+/// Reads durations such as `7d`, `24h` or `30m`, in nanoseconds.
+pub fn parse_duration(text: str) -> Option<i64> {
+    if text.len() < 2 { return .None }
+    let unit: i64 = if text.ends_with("d") { 86_400 } else if text.ends_with("h") { 3_600 } else if text.ends_with("m") { 60 } else { return .None }
+    let count: Option<u64> = try std.num.parse_u64(text[0..text.len() - 1])
+    let .Some(n) = count else { return .None }
+    // Ten years, to stay well inside the range.
+    if n == 0 || n > 5_256_000 { return .None }
+    let seconds = n.to_i64() * unit
+    if seconds > 315_360_000 { return .None }
+    .Some(seconds * NS_PER_S)
+}
+
+/// When each of `history` (newest first) played. Spotify gives one time per play, its end, so a play
+/// starts a track's length earlier, but not before the previous one ended: that one was skipped.
+pub fn plays(history: [Option<spotify.PlayHistory>]) -> Vec<Play> {
+    let out: Vec<Play> = []
+    let floor = std.i64.MIN
+    for i in 0..history.len() {
+        let .Some(h) = history[history.len() - 1 - i] else { continue }
+        let parsed: Option<std.time.Timestamp> = try std.time.parse_rfc3339(h.played_at)
+        let .Some(ended) = parsed else { continue }
+        let start = std.num.max(ended.ns - h.track.duration_ms.to_i64() * 1_000_000, floor)
+        if start < ended.ns {
+            out.push(Play { data: track_data(h.track), span: Span { start, stop: ended.ns } })
+        }
+        floor = std.num.max(floor, ended.ns)
+    }
+    out
+}
+
+/// What is left of `span` outside `taken`, in order.
+pub fn uncovered(span: Span, taken: [Span]) -> Vec<Span> {
+    let left: Vec<Span> = [span]
+    for t in taken {
+        let next: Vec<Span> = []
+        for s in left {
+            if !s.overlaps(t) {
+                next.push(s)
+            } else {
+                if s.start < t.start { next.push(Span { start: s.start, stop: t.start }) }
+                if t.stop < s.stop { next.push(Span { start: t.stop, stop: s.stop }) }
+            }
+        }
+        left = next
+    }
+    left
+}
+
+priv fn event_span(e: aw_client.Event) -> Option<Span> {
+    let at: Option<std.time.Timestamp> = try std.time.parse_rfc3339(e.timestamp)
+    let .Some(t) = at else { return .None }
+    .Some(Span { start: t.ns, stop: t.ns + (e.duration * 1_000_000_000.0).to_i64() })
+}
+
+/// The events that `history` adds inside `window`, given what is `recorded` there already.
+pub fn missing_events(history: [Play], recorded: [aw_client.Event], window: Span) -> Vec<aw_client.Event> {
+    let taken: Vec<Span> = []
+    let seen: Vec<(str, Span)> = []
+    for e in recorded {
+        let .Some(span) = event_span(e) else { continue }
+        taken.push(span)
+        let data: Option<PlayingData> = try std.json.decode<PlayingData>(e.data)
+        if data is .Some(d) { seen.push((d.uri.clone(), span)) }
+    }
+    let out: Vec<aw_client.Event> = []
+    for p in history {
+        let span = Span { start: std.num.max(p.span.start, window.start), stop: std.num.min(p.span.stop, window.stop) }
+        if span.start >= span.stop { continue }
+        // Seen live, so what it left out was a pause.
+        let known = false
+        for s in seen { if s.0 == p.data.uri && s.1.overlaps(span) { known = true } }
+        if known { continue }
+        for piece in uncovered(span, taken) {
+            if piece.stop - piece.start < MIN_PIECE_NS { continue }
+            let seconds = (piece.stop - piece.start).to_f64() / 1_000_000_000.0
+            out.push(aw_client.Event.from_data(std.time.Timestamp { ns: piece.start }, seconds, p.data))
+        }
+    }
+    out
+}
+
+/// Why nothing was filled in, and whether another try could go better.
+@derive(Eq, Show)
+pub struct BackfillError { pub detail: str, pub retry: bool }
+
+priv fn aw_failed(e: aw_client.AwError) -> BackfillError { BackfillError { detail: "ActivityWatch: $e", retry: e.is_retryable() } }
+
+/// Fills in `b` from Spotify's history. Answers how many events that added.
+pub fn Backfill.run(b: Backfill, mut client: spotify.Spotify, aw: aw_client.AwClient, bucket_id: str) -> u64 needs {
+    http.Client, spotify.TokenStore, std.sys.Clock,
+} fails { BackfillError } {
+    let stop = std.time.Timestamp { ns: b.stop }
+    let start: Option<i64> = b.start
+    if start is .None {
+        let latest = aw.get_events(bucket_id, .None, .Some(stop), .Some(1)) catch { e => fail aw_failed(e) }
+        for e in latest {
+            if event_span(e) is .Some(s) { start = .Some(std.num.min(s.stop, b.stop)) }
+        }
+    }
+    if b.sync_ns > 0 { start = .Some(std.num.min(start ?? b.stop, b.stop - b.sync_ns)) }
+    // An empty bucket says nothing about what was missed.
+    let .Some(since) = start else { return 0 }
+    let page = client.recently_played(.Latest, 50) catch {
+        e => fail BackfillError { detail: "Spotify: $e", retry: e.is_retryable() || e.needs_login() }
+    }
+    let history = plays(page.items)
+    // Servers differ in whether an event that began before the start of a query counts.
+    let margin = std.time.Timestamp { ns: since - 3_600 * NS_PER_S }
+    let recorded = aw.get_events(bucket_id, .Some(margin), .Some(stop), .None) catch { e => fail aw_failed(e) }
+    let events = missing_events(history, recorded, Span { start: since, stop: b.stop })
+    if events.len() > 0 { aw.insert_events(bucket_id, events) catch { e => fail aw_failed(e) } }
+    events.len()
+}

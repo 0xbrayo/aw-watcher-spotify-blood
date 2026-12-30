@@ -1,0 +1,209 @@
+namespace aw_watcher_spotify
+
+priv fn track_now(name: str, playing: bool) -> spotify.CurrentlyPlaying {
+    spotify.CurrentlyPlaying {
+        is_playing: playing
+        currently_playing_type: .Some("track")
+        progress_ms: .None
+        timestamp: .None
+        item: .Some(spotify.RawPlayable { json: "{\"type\":\"track\",\"id\":\"t\",\"name\":\"$name\",\"uri\":\"spotify:track:$name\",\"artists\":[{\"name\":\"A\"},{\"name\":\"B\"}],\"album\":{\"name\":\"L\"}}" })
+        context: .None
+    }
+}
+
+test "only named, playing items are recorded" {
+    let want = PlayingData { title: "One", uri: "spotify:track:One", artist: "A", album: "L" }
+    assert playing_data(track_now("One", true))? == .Some(Seen { data: want.clone(), progress_ms: .None, left_ms: .None })
+    assert std.json.encode(want) == r#"{"title":"One","uri":"spotify:track:One","artist":"A","album":"L"}"#
+    assert playing_data(track_now("One", false))? is .None
+    let ad = spotify.CurrentlyPlaying { item: .None, ..track_now("x", true) }
+    assert playing_data(ad)? is .None
+    let episode = spotify.CurrentlyPlaying {
+        item: .Some(spotify.RawPlayable { json: r#"{"type":"episode","id":"e","name":"Ep","uri":"spotify:episode:e","show":{"id":"s","name":"Pod","uri":"spotify:show:s","publisher":"Pub"}}"# })
+        ..track_now("x", true)
+    }
+    let .Some(ep) = playing_data(episode)? else { fail std.Malformed { at: 0 } }
+    assert ep.data == PlayingData { title: "Ep", uri: "spotify:episode:e", artist: "Pub", album: "Pod" }
+}
+
+test "backoff doubles, stops at five minutes, and respects Retry-After" {
+    assert backoff_ms(1, 5_000, .None) == 5_000
+    assert backoff_ms(3, 5_000, .None) == 20_000
+    assert backoff_ms(1_000_000, 5_000, .None) == MAX_BACKOFF_MS
+    assert backoff_ms(1, 5_000, .Some(3_600)) == 3_600_000
+    assert backoff_ms(1, 5_000, .Some(std.u64.MAX)) == 86_400_000
+    assert backoff_ms(4, 3_600_000, .None) == 3_600_000
+}
+
+test "config defaults, limits and mistakes" {
+    let ok = parse_config("[aw-watcher-spotify]\nclient_id = \"abc123\"\nclient_secret = \"old\"\nusername = \"me\"\n", "p")?
+    assert ok == Config { client_id: "abc123", redirect_uri: DEFAULT_REDIRECT_URI, poll_seconds: 5.0, idle_seconds: 30.0 }
+    assert parse_config("[aw-watcher-spotify]\nclient_id = \"a\"\npoll_time = 10\n", "p")?.poll_seconds == 10.0
+    assert (try parse_config(TEMPLATE, "p")) is .Err(ConfigError.Missing { .. })
+    for bad in ["poll_time = 0", "poll_time = -5.0", "poll_time = nan", "poll_time = \"5\"", "idle_poll_time = 0"] {
+        assert (try parse_config("[aw-watcher-spotify]\nclient_id = \"a\"\n$bad\n", "p")) is .Err(ConfigError.Bad { .. })
+    }
+    assert (try parse_config("[aw-watcher-spotify]\nclient_id = \"../x\"\n", "p")) is .Err(ConfigError.Bad { .. })
+}
+
+test "a missing config is created once and never overwritten" {
+    provide { std.sys.MemFs } {
+        assert (try load_config("/c/w/w.toml")) is .Err(ConfigError.Created { .. })
+        assert (try load_config("/c/w/w.toml")) is .Err(ConfigError.Missing { .. })
+        std.sys.write_text("/c/w/w.toml", "[aw-watcher-spotify]\nclient_id = \"abc\"\n")?
+        assert load_config("/c/w/w.toml")?.client_id == "abc"
+    }
+}
+
+test "config lives where ActivityWatch keeps it on each system" {
+    provide { std.sys.Env.Test } {
+        std.sys.Env.Test.set("HOME", "/Users/a")
+        assert config_dir_for("m", .Mac) == .Some("/Users/a/Library/Application Support/activitywatch/m")
+        assert cache_dir_for("m", .Mac) == .Some("/Users/a/Library/Caches/activitywatch/m")
+        assert config_dir_for("m", .Other) == .Some("/Users/a/.config/activitywatch/m")
+    }
+}
+
+priv fn at(s: i64) -> std.time.Timestamp { std.time.Timestamp { ns: (1_700_000_000 + s) * 1_000_000_000 } }
+
+test "a song that ends reaches the queue without waiting for the next one" {
+    provide { http.Client.Stub(.empty()), std.sys.MemFs, std.sys.Env.Test } {
+        std.sys.Env.Test.set_hostname("mac")
+        let aw = aw_client.AwClient.local(CLIENT_NAME, true)?
+        let queue = aw_client.RequestQueue.open_at(aw, "/q/w.jsonl", 10.0)?
+        defer aw_client.RequestQueue.close_quiet(move queue)
+        let r = Recorder.new("b", 5.0, 30.0)
+        let one = playing_data(track_now("One", true))?
+        let two = playing_data(track_now("Two", true))?
+        assert r.observe(mut queue, one, at(0))?
+        assert !r.observe(mut queue, one, at(5))?
+        assert queue.queued_count() == 0
+        assert r.observe(mut queue, two, at(10))?
+        assert queue.queued_count() == 1
+        assert r.observe(mut queue, .None, at(15))?
+        assert queue.queued_count() == 2
+        assert !r.observe(mut queue, .None, at(20))?
+        assert queue.queued_count() == 2
+        assert queue.pending_count() == 0
+    }
+}
+
+priv fn seen(name: str, progress_ms: u64, left_ms: u64) -> Option<Seen> {
+    .Some(Seen { data: song(name), progress_ms: .Some(progress_ms), left_ms: .Some(left_ms) })
+}
+
+priv fn song(name: str) -> PlayingData { PlayingData { title: name.clone(), uri: "spotify:track:$name", artist: "A", album: "L" } }
+
+test "a song change between two polls is timed by the new song's progress" {
+    provide { http.Client.Stub(.empty()), std.sys.MemFs, std.sys.Env.Test } {
+        std.sys.Env.Test.set_hostname("mac")
+        let aw = aw_client.AwClient.local(CLIENT_NAME, true)?
+        let queue = aw_client.RequestQueue.open_at(aw, "/q/w.jsonl", 10.0)?
+        defer aw_client.RequestQueue.close_quiet(move queue)
+        let r = Recorder.new("b", 5.0, 30.0)
+        assert r.observe(mut queue, seen("One", 60_000, 90_000), at(0))?
+        // Two began 2 s ago, so One was heard for 3 s.
+        assert r.observe(mut queue, seen("Two", 2_000, 90_000), at(5))?
+        // Three was resumed in the middle: nothing says since when.
+        assert r.observe(mut queue, seen("Three", 50_000, 1_000), at(10))?
+        // Four began 1 s ago, but Three had only 1 s left at the last poll: silence in between.
+        assert r.observe(mut queue, seen("Four", 1_000, 90_000), at(15))?
+        assert r.observe(mut queue, .None, at(20))?
+        // The first check after a quiet spell still finds the start.
+        assert r.observe(mut queue, seen("Five", 20_000, 90_000), at(50))?
+        assert r.observe(mut queue, .None, at(55))?
+        // After a long silence it doesn't guess.
+        assert r.observe(mut queue, seen("Six", 60_000, 90_000), at(355))?
+        queue.flush_pending()?
+        let got: Vec<str> = []
+        for line in std.sys.Fs.read_text("/q/w.jsonl")?.trim().split("\n") {
+            let e = std.json.decode<Queued>(line)?.event
+            let began = (std.time.parse_rfc3339(e.timestamp)?.ns / 1_000_000_000) - 1_700_000_000
+            got.push("${e.decode_data<PlayingData>()?.title} $began+${e.duration.to_i64()}")
+        }
+        assert got == ["One 0+3", "Two 3+2", "Three 10+1", "Four 14+1", "Five 30+20", "Six 355+0"]
+    }
+}
+
+@derive(std.Json)
+priv struct Queued { event: aw_client.Event }
+
+test "polls follow the end of a song and slow down when idle" {
+    assert next_poll_ms(seen("a", 0, 60_000), 0, 5_000, 30_000) == 5_000
+    assert next_poll_ms(seen("a", 0, 2_000), 0, 5_000, 30_000) == 2_500
+    assert next_poll_ms(seen("a", 0, 10), 0, 5_000, 30_000) == 1_000
+    assert next_poll_ms(.Some(Seen { data: song("a"), progress_ms: .None, left_ms: .None }), 0, 5_000, 30_000) == 5_000
+    assert next_poll_ms(.None, 1, 5_000, 30_000) == 5_000
+    assert next_poll_ms(.None, 3, 5_000, 30_000) == 20_000
+    assert next_poll_ms(.None, 1_000_000, 5_000, 30_000) == 30_000
+    assert next_poll_ms(.None, 9, 60_000, 30_000) == 60_000
+}
+
+test "--sync durations" {
+    assert parse_duration("7d") == .Some(604_800_000_000_000)
+    assert parse_duration("24h") == .Some(86_400_000_000_000)
+    assert parse_duration("30m") == .Some(1_800_000_000_000)
+    for bad in ["", "d", "30s", "abc", "-1d", "0h", "1.5h", "99999999999999999999d", "5000000d", "7é"] {
+        assert parse_duration(bad) is .None
+    }
+}
+
+priv fn heard(name: str, ended: i64, seconds: u64) -> Option<spotify.PlayHistory> {
+    let decoded: Option<spotify.Track> = try std.json.decode<spotify.Track>("{\"name\":\"$name\",\"uri\":\"spotify:track:$name\",\"duration_ms\":${seconds * 1_000},\"artists\":[{\"name\":\"A\"}],\"album\":{\"name\":\"L\"}}")
+    let .Some(track) = decoded else { return .None }
+    .Some(spotify.PlayHistory { track, played_at: std.time.format_rfc3339(at(ended)), context: .None })
+}
+
+priv fn span(start: i64, stop: i64) -> Span { Span { start: at(start).ns, stop: at(stop).ns } }
+
+test "history becomes plays that don't overlap" {
+    // Two was skipped 40 s after One ended; a hole in the page and a bad time are passed over.
+    let history = [heard("Three", 440, 200), .None, heard("Two", 240, 180), heard("One", 200, 100)]
+    let got = plays(history)
+    assert got.map({ p => p.span }) == [span(100, 200), span(200, 240), span(240, 440)]
+    assert got[1].data == song("Two")
+}
+
+test "only what was not recorded is filled in" {
+    assert uncovered(span(0, 100), [span(20, 30), span(90, 120), span(200, 300)]) == [span(0, 20), span(30, 90)]
+    let history = plays([heard("Four", 460, 60), heard("Three", 390, 100), heard("Two", 240, 100), heard("One", 100, 100)])
+    let recorded = [
+        // Two was seen live with a pause in it, and something else overlapped the end of Three.
+        aw_client.Event.from_data(at(150), 20.0, song("Two"))
+        aw_client.Event.from_data(at(380), 30.0, song("Other"))
+    ]
+    let events = missing_events(history, recorded, span(50, 430))
+    let got = events.map({ e => "${e.timestamp} ${e.duration.to_i64()}" })
+    assert got == [
+        "${std.time.format_rfc3339(at(50))} 50"
+        "${std.time.format_rfc3339(at(290))} 90"
+        "${std.time.format_rfc3339(at(410))} 20"
+    ]
+    // Doing it again adds nothing.
+    let all: Vec<aw_client.Event> = [recorded[0].clone(), recorded[1].clone()]
+    for e in events { all.push(e.clone()) }
+    assert missing_events(history, all, span(50, 430)).len() == 0
+}
+
+test "the log file rotates" {
+    provide { std.sys.MemFs } {
+        for line in ["one", "two", "three"] { append_line("/l/w.log", line, 8)? }
+        assert std.sys.Fs.read_text("/l/w.log")? == "three\n"
+        assert std.sys.Fs.read_text("/l/w-old.log")? == "one\ntwo\n"
+    }
+}
+
+test "the server's API key is only read for a server on this computer" {
+    provide { std.sys.MemFs, std.sys.Env.Test } {
+        std.sys.Env.Test.set("HOME", "/u")
+        let dir = "/u/Library/Application Support/activitywatch/aw-server-rust"
+        std.sys.Fs.make_dir_all(dir)?
+        assert server_api_key("127.0.0.1", false, .Mac) is .None
+        std.sys.write_text("$dir/config.toml", "port = 5600\n[auth]\n#api_key = \"x\"\n")?
+        assert server_api_key("127.0.0.1", false, .Mac) is .None
+        std.sys.write_text("$dir/config.toml", "[auth]\napi_key = \"k\"\n")?
+        assert server_api_key("127.0.0.1", false, .Mac) == .Some("k")
+        assert server_api_key("127.0.0.1", true, .Mac) is .None
+        assert server_api_key("192.168.1.5", false, .Mac) is .None
+    }
+}

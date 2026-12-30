@@ -1,0 +1,312 @@
+namespace aw_watcher_spotify
+
+pub const VERSION: str = "0.1.0"
+priv const LOGIN_TIMEOUT_MS: u64 = 300_000
+priv const NS_PER_MS: u64 = 1_000_000
+
+/// Records what you play on Spotify in ActivityWatch.
+@derive(cli.Command, Eq, Show)
+@cli.Command(name: "aw-watcher-spotify", version: "0.1.0")
+pub struct Cli {
+    @cli.Command(long: "testing", help: "Use the testing server (port 5666) and a separate queue")
+    pub testing: bool = false
+    @cli.Command(long: "host", help: "ActivityWatch server host")
+    pub host: Option<str> = .None
+    @cli.Command(long: "port", help: "ActivityWatch server port")
+    pub port: Option<u16> = .None
+    @cli.Command(long: "verbose", help: "Also log every poll")
+    pub verbose: bool = false
+    @cli.Command(long: "sync", help: "Also fill in missed plays from this far back, such as 24h or 7d (Spotify keeps about 50)")
+    pub sync: Option<str> = .None
+    @cli.Command(long: "no-browser", help: "Print the login link instead of opening it")
+    pub no_browser: bool = false
+    @cli.Command(long: "config", help: "Config file to use instead of the default one")
+    pub config: Option<str> = .None
+    @cli.Command(long: "spotify-api-url", help: "Spotify Web API base URL, for testing against a mock")
+    pub spotify_api_url: Option<str> = .None
+    @cli.Command(long: "spotify-auth-url", help: "Spotify accounts base URL, for testing against a mock")
+    pub spotify_auth_url: Option<str> = .None
+}
+
+/// Why the watcher stopped, in words for the user.
+priv struct Stop { message: str }
+
+priv fn log(line: str) needs { Log } { Log.line(line) }
+
+/// Waits `ms`, or less when a signal asks to stop. Answers whether one did.
+priv fn pause(signals: std.sys.SignalWatcher, ms: u64) -> bool needs { std.sys.Signals, std.sys.Clock } {
+    let timer = std.time.Timer.start()
+    loop {
+        let gone = timer.elapsed_ms()
+        if gone >= ms { return false }
+        let got = std.sys.Signals.wait(signals, .Some((ms - gone) * NS_PER_MS)) catch {
+            // Without signals the watcher can still sleep; Ctrl-C then takes one more poll.
+            std.sys.IoError { .. } => {
+                std.time.sleep(std.time.millis((ms - gone).to_i64()))
+                return false
+            }
+        }
+        if got is .Some(_) { return true }
+    }
+}
+
+/// Opens `url` in the user's browser. The URL is an argument of its own, never shell text.
+priv fn open_browser(url: str) -> bool needs { std.sys.Process, std.sys.Env } {
+    let (program, args): (str, Vec<str>) = match platform() {
+        .Mac => ("open", [url.clone()])
+        .Windows => ("rundll32", ["url.dll,FileProtocolHandler", url.clone()])
+        .Other => ("xdg-open", [url.clone()])
+    }
+    let cmd = std.sys.command(program)
+    cmd.args = args
+    cmd.timeout_ns = 10_000 * NS_PER_MS
+    let done: Option<std.sys.Output> = try std.sys.Process.run(cmd)
+    done.is_some()
+}
+
+/// Logs the user in through the browser. Answers `false` when a signal asked to stop.
+priv fn login(mut client: spotify.Spotify, signals: std.sys.SignalWatcher, no_browser: bool) -> bool needs {
+    http.Client, spotify.TokenStore, std.sys.Clock, std.sys.Env, std.sys.Net, std.sys.Poll,
+    std.sys.Process, std.sys.Random, std.sys.Signals, std.sys.Stdio, Log,
+} fails { Stop } {
+    let attempt = client.begin_login() catch { e => fail Stop { message: "Can't start the Spotify login: $e" } }
+    client.wait_for_login(attempt, signals, LOGIN_TIMEOUT_MS, { =>
+        let opened = !no_browser && open_browser(attempt.url)
+        if opened { log("Log in to Spotify in the browser window that just opened. If there is none, open this link:") }
+        else { log("Open this link to log in to Spotify:") }
+        std.sys.Stdio.eprintln(attempt.url)
+    }) catch {
+        spotify.LoginError.Interrupted => return false
+        spotify.LoginError.TimedOut => fail Stop { message: "Nobody logged in to Spotify within 5 minutes. Start aw-watcher-spotify again to retry." }
+        spotify.LoginError.Listen { detail } => fail Stop { message: "Can't listen for the Spotify login on $detail" }
+        spotify.LoginError.BadRedirectUri { detail } => fail Stop { message: "redirect_uri: $detail" }
+        spotify.SpotifyError.Auth { code, description, .. } => fail Stop { message: "Spotify refused the login: $code $description" }
+        spotify.SpotifyError.Transport { detail, .. } => fail Stop { message: "Can't reach Spotify to finish the login: $detail" }
+        _ => fail Stop { message: "The Spotify login failed. Check the connection, then start aw-watcher-spotify again." }
+    }
+    log("Logged in to Spotify")
+    true
+}
+
+/// The ActivityWatch server to use: flags first, then `aw-client.toml`, then the defaults.
+priv fn aw_server(args: Cli) -> aw_client.ClientConfig needs { std.sys.Env, std.sys.Fs, Log } {
+    let cfg = aw_client.ClientConfig.default_for(args.testing)
+    if config_dir_for("aw-client", platform()) is .Some(dir) {
+        let path = std.path.join(dir, "aw-client.toml")
+        try {
+            cfg = aw_client.parse_config(std.sys.Fs.read_text(path)?, args.testing)?
+        } catch {
+            std.sys.IoError { kind, .. } => if !(kind is .NotFound) { log("Ignoring $path: ${kind.message()}") }
+            std.Malformed { .. } => log("Ignoring $path: not UTF-8 text")
+            aw_client.ConfigError { detail } => log("Ignoring $path: $detail")
+        }
+    }
+    if args.host is .Some(h) { cfg.hostname = h.clone() }
+    if args.port is .Some(p) { cfg.port = p }
+    cfg
+}
+
+/// Sends what is queued, and says so once when the server goes away or comes back. Answers whether
+/// everything arrived.
+priv fn deliver(mut queue: aw_client.RequestQueue, mut online: Option<bool>) -> bool needs { http.Client, std.sys.Fs, Log } {
+    let report = queue.drain() catch {
+        e => {
+            log("Can't update the heartbeat queue: ${e.kind.message()}")
+            return false
+        }
+    }
+    if online != Option.Some(report.connected) {
+        if report.connected { log("Connected to ActivityWatch") }
+        else { log("ActivityWatch doesn't answer. Events are kept on disk until it does.") }
+        online = .Some(report.connected)
+    }
+    report.connected && report.remaining == 0
+}
+
+/// Tries to fill in `due`. Answers what is still to do.
+priv fn fill_in(
+    due: Backfill,
+    mut client: spotify.Spotify,
+    aw: aw_client.AwClient,
+    bucket_id: str,
+    now: std.time.Timestamp,
+) -> Option<Backfill> needs { http.Client, spotify.TokenStore, std.sys.Clock, Log } {
+    if now.ns < due.not_before { return .Some(due) }
+    let later = Backfill { not_before: now.ns + (BACKFILL_RETRY_MS * NS_PER_MS).to_i64(), ..due }
+    let added = due.run(mut client, aw, bucket_id) catch {
+        BackfillError { detail, retry } => {
+            log("Can't fill in missed plays: $detail")
+            return if retry { .Some(later) } else { .None }
+        }
+    }
+    if added > 0 { log("Added $added missed plays from Spotify's history") }
+    .None
+}
+
+/// Polls until a signal arrives.
+priv fn watch(
+    mut client: spotify.Spotify,
+    mut queue: aw_client.RequestQueue,
+    mut recorder: Recorder,
+    signals: std.sys.SignalWatcher,
+    cfg: Config,
+    aw: aw_client.AwClient,
+    sync_ns: Option<i64>,
+    args: Cli,
+) needs {
+    http.Client, spotify.TokenStore, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll,
+    std.sys.Process, std.sys.Random, std.sys.Signals, std.sys.Stdio, Log,
+} fails { Stop } {
+    let poll_ms = (cfg.poll_seconds * 1_000.0).to_u64()
+    let idle_ms = (cfg.idle_seconds * 1_000.0).to_u64()
+    let gap_ns = (std.num.max(BACKFILL_GAP_MS, 2 * std.num.max(poll_ms, idle_ms)) * NS_PER_MS).to_i64()
+    let online: Option<bool> = .None
+    let failures: u64 = 0
+    let idle_polls: u64 = 0
+    let last_ok: Option<std.time.Timestamp> = .None
+    let due: Option<Backfill> = .None
+    loop {
+        if !client.is_logged_in() {
+            log("No saved Spotify login")
+            if !login(mut client, signals, args.no_browser)? { return }
+        }
+        let timer = std.time.Timer.start()
+        let wait_ms = poll_ms
+        let polled = try poll_once(mut client)
+        match move polled {
+            .Ok(seen) => {
+                failures = 0
+                let now = std.time.Timestamp { ns: std.time.wall_ns() }
+                if last_ok is .Some(last) {
+                    // A backfill that is still waiting starts earlier, so it only has to reach further.
+                    if now.ns - last.ns > gap_ns {
+                        due = .Some(if due is .Some(d) { Backfill { stop: now.ns, ..d } } else { Backfill.for_gap(last, now) })
+                    }
+                } else {
+                    due = .Some(Backfill.at_start(now, sync_ns))
+                }
+                last_ok = .Some(now)
+                idle_polls = if seen is .Some(_) { 0 } else { idle_polls + 1 }
+                wait_ms = next_poll_ms(seen, idle_polls, poll_ms, idle_ms)
+                let changed = recorder.observe(mut queue, seen, now) catch {
+                    e => {
+                        log("Can't write to the heartbeat queue: ${e.kind.message()}")
+                        false
+                    }
+                }
+                let line = if seen is .Some(s) { "Playing: ${s.data.describe()}" } else { "Nothing is playing" }
+                // Repeats are for whoever is watching the terminal, not for the log file.
+                if changed { log(line) } else if args.verbose { std.sys.Stdio.eprintln("$line (next check in ${wait_ms / 1_000} s)") }
+            }
+            .Err(e) => {
+                if e.needs_login() {
+                    log("Spotify no longer accepts the saved login")
+                    client.forget_token()
+                    wait_ms = 0
+                } else if e.is_retryable() {
+                    failures += 1
+                    let asked: Option<u64> = if e is .RateLimited { retry_after_s, .. } { retry_after_s } else { .None }
+                    wait_ms = backoff_ms(failures, poll_ms, asked)
+                    log("Spotify poll failed, next try in ${wait_ms / 1_000} s: $e")
+                } else {
+                    fail Stop { message: "Spotify refused the request: $e" }
+                }
+            }
+        }
+        if client.take_store_error() is .Some(e) {
+            log("Can't save the Spotify login, so the next start will ask for it again: ${e.detail}")
+        }
+        let delivered = deliver(mut queue, mut online)
+        if delivered && failures == 0 && client.is_logged_in() && due is .Some(d) {
+            due = fill_in(d, mut client, aw, recorder.bucket_id, std.time.Timestamp { ns: std.time.wall_ns() })
+        }
+        // Count the time the requests took, so polls stay evenly spaced.
+        let spent = timer.elapsed_ms()
+        let left = if spent < wait_ms { wait_ms - spent } else { 0 }
+        if pause(signals, left) { return }
+    }
+}
+
+priv fn poll_once(mut client: spotify.Spotify) -> Option<Seen> needs { http.Client, spotify.TokenStore, std.sys.Clock } fails { spotify.SpotifyError } {
+    let .Some(now) = client.currently_playing()? else { return .None }
+    playing_data(now)?
+}
+
+priv fn run(args: Cli) needs {
+    http.Client, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process,
+    std.sys.Random, std.sys.Signals, std.sys.Stdio, Log,
+} fails { Stop } {
+    let os = platform()
+    let sync_ns: Option<i64> = if args.sync is .Some(text) {
+        let .Some(ns) = parse_duration(text) else { fail Stop { message: "--sync takes a time such as 7d, 24h or 30m, not $text" } }
+        .Some(ns)
+    } else { .None }
+    let config_path = if args.config is .Some(p) { p.clone() } else {
+        let .Some(dir) = config_dir_for(CLIENT_NAME, os) else { fail Stop { message: "No config folder: is HOME set?" } }
+        std.path.join(dir, "aw-watcher-spotify.toml")
+    }
+    let cfg = load_config(config_path) catch { e => fail Stop { message: e.message() } }
+    let .Some(cache) = cache_dir_for(CLIENT_NAME, os) else { fail Stop { message: "No cache folder: is HOME set?" } }
+
+    let client = spotify.Spotify.pkce(cfg.client_id, cfg.redirect_uri, [spotify.SCOPE_USER_READ_CURRENTLY_PLAYING, spotify.SCOPE_USER_READ_RECENTLY_PLAYED])
+        .with_base_urls(args.spotify_api_url ?? spotify.API_BASE.clone(), args.spotify_auth_url ?? spotify.AUTH_BASE.clone()) catch {
+            e => fail Stop { message: "$e" }
+        }
+
+    let server = aw_server(args)
+    let aw = aw_client.AwClient.new(server.hostname, server.port, CLIENT_NAME) catch { e => fail Stop { message: "ActivityWatch client: $e" } }
+    aw.api_key = server_api_key(aw.host, args.testing, os)
+    // Two watchers would refresh the same login and race each other's refresh token.
+    let lock = aw_client.SingleInstance.acquire(aw.name, aw.host, aw.port) catch {
+        aw_client.LockError.AlreadyRunning { .. } => fail Stop { message: "aw-watcher-spotify is already running" }
+        e => fail Stop { message: "Can't take the instance lock: $e" }
+    }
+    defer aw_client.SingleInstance.close(move lock)
+    let queue = aw_client.RequestQueue.open(aw, args.testing) catch { e => fail Stop { message: "Can't open the heartbeat queue: $e" } }
+    defer aw_client.RequestQueue.close_quiet(move queue)
+    let bucket_id = aw.default_bucket_id()
+    queue.register_bucket(bucket_id, EVENT_TYPE)
+    let recorder = Recorder.new(bucket_id, cfg.poll_seconds, cfg.idle_seconds)
+
+    // Ctrl-Break on Windows arrives as Quit. Elsewhere Quit keeps its own meaning, a core dump.
+    let stops: Vec<std.sys.Signal> = if os is .Windows { [.Int, .Term, .Quit] } else { [.Int, .Term] }
+    let signals = std.sys.Signals.open(stops) catch { e => fail Stop { message: "Can't watch for signals: ${e.kind.message()}" } }
+    defer { std.sys.Signals.close(move signals) ?? () }
+
+    log("Watching Spotify for $bucket_id at ${aw.base_url}")
+    // A token belongs to one app, so another client_id starts with its own login.
+    let token_path = std.path.join(cache, "blood-token-${cfg.client_id}.json")
+    provide { spotify.TokenStore.File(token_path) } {
+        watch(mut client, mut queue, mut recorder, signals, cfg, aw, sync_ns, args)?
+    }
+    // Send the last heartbeat now rather than at the next start.
+    let flushed = (try queue.flush_pending()).is_ok()
+    if flushed { let _ = (try queue.drain()).is_ok() }
+    log("Stopped")
+}
+
+pub fn main() -> u8 {
+    // Spotify is only ever reached over https: `Spotify.with_base_urls` sees to that. Cleartext and
+    // private addresses are for the ActivityWatch server.
+    provide {
+        std.sys.Host
+        http.DnsLookup
+        tls.awslc.Sys
+        tls.awslc.Live
+        http.ClientFetch(aw_client.AwClient.live_fetch_config())
+    } {
+        let parsed = try cli.try_parse_env_as<Cli>(CLIENT_NAME, VERSION)
+        let args = match move parsed {
+            .Ok(c) => c
+            .Err(usage) => return cli.report(move usage)
+        }
+        provide { Log.To(log_path_for(CLIENT_NAME, args.testing, platform())) } {
+            try { run(args)?; 0 } catch {
+                Stop { message } => {
+                    log(message)
+                    1
+                }
+            }
+        }
+    }
+}

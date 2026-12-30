@@ -1,0 +1,165 @@
+namespace aw_watcher_spotify
+
+pub const DEFAULT_REDIRECT_URI: str = "http://127.0.0.1:8088"
+pub const DEFAULT_POLL_SECONDS: f64 = 5.0
+pub const DEFAULT_IDLE_POLL_SECONDS: f64 = 30.0
+
+/// The operating system family, which decides where ActivityWatch keeps its files.
+@derive(Copy, Eq, Show)
+pub enum Platform { Mac, Windows, Other }
+
+priv fn platform() -> Platform needs { std.sys.Env } {
+    if std.sys.host_is_windows() { return .Windows }
+    if std.os.macos() { .Mac } else { .Other }
+}
+
+priv fn join_all(root: str, parts: [str]) -> str {
+    let out = root.clone()
+    for p in parts { out = std.path.join(out, p) }
+    out
+}
+
+/// The folder for `module`'s config, where `aw-core` puts it. Blood's own `config_dir` answers
+/// `~/.config` on macOS, which ActivityWatch doesn't use.
+priv fn config_dir_for(module: str, os: Platform) -> Option<str> needs { std.sys.Env } {
+    match os {
+        .Mac => {
+            let .Some(home) = std.sys.Env.var_non_empty("HOME") else { return .None }
+            .Some(join_all(home, ["Library", "Application Support", "activitywatch", module.clone()]))
+        }
+        .Windows => {
+            let .Some(local) = std.sys.Env.var_non_empty("LOCALAPPDATA") else { return .None }
+            .Some(join_all(local, ["activitywatch", "activitywatch", module.clone()]))
+        }
+        .Other => {
+            let .Some(root) = std.sys.config_dir() else { return .None }
+            .Some(join_all(root, ["activitywatch", module.clone()]))
+        }
+    }
+}
+
+/// The folder for this watcher's token, by the same rules.
+priv fn cache_dir_for(module: str, os: Platform) -> Option<str> needs { std.sys.Env } {
+    match os {
+        .Mac => {
+            let .Some(home) = std.sys.Env.var_non_empty("HOME") else { return .None }
+            .Some(join_all(home, ["Library", "Caches", "activitywatch", module.clone()]))
+        }
+        .Windows => {
+            let .Some(local) = std.sys.Env.var_non_empty("LOCALAPPDATA") else { return .None }
+            .Some(join_all(local, ["activitywatch", "activitywatch", "Cache", module.clone()]))
+        }
+        .Other => {
+            let .Some(root) = std.sys.cache_dir() else { return .None }
+            .Some(join_all(root, ["activitywatch", module.clone()]))
+        }
+    }
+}
+
+@derive(Eq, Show)
+pub struct Config {
+    pub client_id: str
+    pub redirect_uri: str
+    pub poll_seconds: f64
+    /// The longest wait between polls while nothing plays.
+    pub idle_seconds: f64
+}
+
+@derive(Eq, Show)
+pub enum ConfigError {
+    /// There was no config file, so one was written for the user to fill in.
+    Created { path: str }
+    Missing { path: str, key: str }
+    Bad { path: str, detail: str }
+}
+
+pub fn ConfigError.message(e: ConfigError) -> str {
+    match e {
+        .Created { path } => "Created $path. Put your Spotify client_id in it, then start aw-watcher-spotify again. Get one at https://developer.spotify.com/dashboard"
+        .Missing { path, key } => "$key is missing in $path. Get one at https://developer.spotify.com/dashboard"
+        .Bad { path, detail } => "$path: $detail"
+    }
+}
+
+priv const TEMPLATE: str = """
+[aw-watcher-spotify]
+# From https://developer.spotify.com/dashboard. No client secret is needed.
+# Add http://127.0.0.1:8088 to the app's Redirect URIs.
+client_id = ""
+# redirect_uri = "http://127.0.0.1:8088"
+# Seconds between checks while something plays, and at most while nothing does:
+# poll_time = 5.0
+# idle_poll_time = 30.0
+"""
+
+priv fn seconds(table: toml.Value, key: str, default: f64, path: str) -> f64 fails { ConfigError } {
+    if table.get(key) is .None { return default }
+    let value: f64 = if table.get_int(key) is .Some(n) { n.to_f64() } else if table.get_float(key) is .Some(x) { x } else {
+        fail ConfigError.Bad { path: path.clone(), detail: "$key must be a number" }
+    }
+    if !(value >= 1.0 && value <= 3600.0) {
+        fail ConfigError.Bad { path: path.clone(), detail: "$key must be 1 to 3600 seconds" }
+    }
+    value
+}
+
+/// Reads the config text. `path` is only for messages.
+pub fn parse_config(raw: str, path: str) -> Config fails { ConfigError } {
+    let root = toml.parse(raw) catch { e => fail ConfigError.Bad { path: path.clone(), detail: "$e" } }
+    let .Some(table) = root.get_table(CLIENT_NAME) else {
+        fail ConfigError.Missing { path: path.clone(), key: "[aw-watcher-spotify]" }
+    }
+    let client_id = (table.get_str("client_id") ?? "").trim()
+    if client_id.is_empty() { fail ConfigError.Missing { path: path.clone(), key: "client_id" } }
+    // It becomes part of a file name.
+    for i in 0..client_id.len() {
+        let b = client_id.byte(i)
+        if !((b >= '0' && b <= '9') || (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z')) {
+            fail ConfigError.Bad { path: path.clone(), detail: "client_id must be letters and digits only" }
+        }
+    }
+    let poll = seconds(table, "poll_time", DEFAULT_POLL_SECONDS, path)?
+    let idle = seconds(table, "idle_poll_time", DEFAULT_IDLE_POLL_SECONDS, path)?
+    let redirect = (table.get_str("redirect_uri") ?? DEFAULT_REDIRECT_URI.clone()).trim()
+    Config { client_id: client_id.clone(), redirect_uri: redirect.clone(), poll_seconds: poll, idle_seconds: idle }
+}
+
+/// Loads the config at `path`, writing a template there first when there is none.
+pub fn load_config(path: str) -> Config needs { std.sys.Fs } fails { ConfigError } {
+    let raw = std.sys.Fs.read_text(path) catch {
+        std.sys.IoError { kind, .. } => {
+            if !(kind is .NotFound) { fail ConfigError.Bad { path: path.clone(), detail: kind.message() } }
+            write_template(path)?
+            fail ConfigError.Created { path: path.clone() }
+        }
+        std.Malformed { .. } => fail ConfigError.Bad { path: path.clone(), detail: "not UTF-8 text" }
+    }
+    parse_config(raw, path)?
+}
+
+priv fn write_template(path: str) needs { std.sys.Fs } fails { ConfigError } {
+    try {
+        std.sys.Fs.make_dir_all(std.path.parent(path) ?? ".")?
+        std.sys.Fs.write(path, std.bytes.of_str(TEMPLATE.trim_start()))?
+    } catch {
+        e => fail ConfigError.Bad { path: path.clone(), detail: "can't create it: ${e.kind.message()}" }
+    }
+}
+
+/// The key a local aw-server-rust asks for: `[auth] api_key` in its own config, or `.None` when it
+/// has none. Only for a server on this computer: the key is sent without encryption.
+pub fn server_api_key(host: str, testing: bool, os: Platform) -> Option<str> needs { std.sys.Env, std.sys.Fs } {
+    if !(host == "127.0.0.1" || host == "localhost" || host == "::1" || host == "[::1]") { return .None }
+    let .Some(dir) = config_dir_for("aw-server-rust", os) else { return .None }
+    let file = if testing { "config-testing.toml" } else { "config.toml" }
+    let raw = std.sys.Fs.read_text(std.path.join(dir, file)) catch {
+        std.sys.IoError { .. } => return .None
+        std.Malformed { .. } => return .None
+    }
+    // The server itself reports a config it can't read.
+    let parsed: Option<toml.Value> = try toml.parse(raw)
+    let .Some(root) = parsed else { return .None }
+    let .Some(auth) = root.get_table("auth") else { return .None }
+    let .Some(key) = auth.get_str("api_key") else { return .None }
+    if key.is_empty() { .None } else { .Some(key.clone()) }
+}

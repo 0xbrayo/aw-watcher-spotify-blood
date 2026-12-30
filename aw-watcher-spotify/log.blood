@@ -1,0 +1,60 @@
+namespace aw_watcher_spotify
+
+/// A full log file is renamed to `…-old.log`, so the two never take more than twice this.
+pub const MAX_LOG_BYTES: u64 = 8_388_608
+
+/// Where the watcher says what it does.
+pub service Log {
+    fn line(text: str)
+}
+
+/// Logs to stderr, and to the file at `path` when there is one. A log that can't be written never
+/// stops the watcher.
+pub layer Log.To(path: Option<str>): Log needs { std.sys.Stdio, std.sys.Clock, std.sys.Fs } {
+    fn line(text: str) {
+        let stamped = "${std.time.format_rfc3339(std.time.Timestamp { ns: std.time.wall_ns() })} $text"
+        std.sys.Stdio.eprintln(stamped)
+        if path is .Some(p) { let _ = (try append_line(p, stamped, MAX_LOG_BYTES)).is_ok() }
+    }
+}
+
+/// The log file's path, where `aw-core` puts it.
+priv fn log_path_for(module: str, testing: bool, os: Platform) -> Option<str> needs { std.sys.Env } {
+    let dir = match os {
+        .Mac => {
+            let .Some(home) = std.sys.Env.var_non_empty("HOME") else { return .None }
+            join_all(home, ["Library", "Logs", "activitywatch", module.clone()])
+        }
+        .Windows => {
+            let .Some(local) = std.sys.Env.var_non_empty("LOCALAPPDATA") else { return .None }
+            join_all(local, ["activitywatch", "activitywatch", "Logs", module.clone()])
+        }
+        .Other => {
+            let .Some(root) = std.sys.cache_dir() else { return .None }
+            join_all(root, ["activitywatch", "log", module.clone()])
+        }
+    }
+    let suffix = if testing { "-testing" } else { "" }
+    .Some(std.path.join(dir, "$module$suffix.log"))
+}
+
+priv fn old_log_path(path: str) -> str {
+    if path.ends_with(".log") { "${path[0..path.len() - 4]}-old.log" } else { "$path-old" }
+}
+
+priv fn append_line(path: str, line: str, max_bytes: u64) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let size: Option<std.sys.Stat> = try std.sys.Fs.stat(path)
+    if size is .Some(s) {
+        if s.len >= max_bytes { std.sys.Fs.rename(path, old_log_path(path))? }
+    } else {
+        std.sys.Fs.make_dir_all(std.path.parent(path) ?? ".")?
+    }
+    let fd = std.sys.Fs.open(path, .Append)?
+    try { std.sys.Fs.write_all(fd, std.bytes.of_str("$line\n"))? } catch {
+        e => {
+            std.sys.Fs.close_quiet(move fd)
+            fail e
+        }
+    }
+    std.sys.Fs.close(move fd)?
+}

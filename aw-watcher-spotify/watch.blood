@@ -1,0 +1,153 @@
+namespace aw_watcher_spotify
+
+pub const CLIENT_NAME: str = "aw-watcher-spotify"
+/// The same type and data keys as the Python aw-watcher-spotify, so old and new events add up.
+pub const EVENT_TYPE: str = "currently-playing"
+pub const MAX_BACKOFF_MS: u64 = 300_000
+
+/// The data of one event.
+@derive(std.Json, Eq, Show)
+pub struct PlayingData {
+    pub title: str
+    pub uri: str
+    pub artist: str
+    pub album: str
+}
+
+/// What one poll saw playing, and where in it playback was.
+@derive(Eq, Show)
+pub struct Seen {
+    pub data: PlayingData
+    pub progress_ms: Option<u64>
+    /// Until it ends; `.None` when Spotify doesn't say.
+    pub left_ms: Option<u64>
+}
+
+priv fn track_data(t: spotify.Track) -> PlayingData {
+    // The first artist only, like the Python watcher: "top artists" groups by this text.
+    let artist = if t.artists.len() > 0 { t.artists[0].name.clone() } else { "" }
+    let album = if t.album is .Some(a) { a.name.clone() } else { "" }
+    PlayingData { title: t.name.clone(), uri: t.uri.clone(), artist, album }
+}
+
+/// What to record for `now`, or `.None` when nothing that has a name is playing: paused, an ad, or
+/// a private session.
+pub fn playing_data(now: spotify.CurrentlyPlaying) -> Option<Seen> fails { spotify.SpotifyError } {
+    if !now.is_playing { return .None }
+    let .Some(raw) = now.item else { return .None }
+    let (data, duration_ms): (PlayingData, u64) = match raw.decode()? {
+        .Track(t) => (track_data(t), t.duration_ms)
+        .Episode(e) => {
+            let (artist, album): (str, str) = if e.show is .Some(s) {
+                (s.publisher.clone() ?? "", s.name.clone())
+            } else {
+                ("", "")
+            }
+            (PlayingData { title: e.name.clone(), uri: e.uri.clone(), artist, album }, e.duration_ms)
+        }
+        .Other { uri, name, .. } => (PlayingData { title: name.clone(), uri: uri.clone(), artist: "", album: "" }, 0)
+    }
+    let at = now.progress_ms ?? 0
+    let left_ms: Option<u64> = if now.progress_ms is .Some(_) && duration_ms > at { .Some(duration_ms - at) } else { .None }
+    .Some(Seen { data, progress_ms: now.progress_ms, left_ms })
+}
+
+pub fn PlayingData.describe(d: PlayingData) -> str {
+    let by = if d.artist.is_empty() { "" } else { " - ${d.artist}" }
+    let on = if d.album.is_empty() { "" } else { " (${d.album})" }
+    "${d.title}$by$on"
+}
+
+/// How long to wait after the `failures`th failure in a row. It doubles up to `MAX_BACKOFF_MS`, but
+/// is never shorter than what Spotify's `Retry-After` asks for.
+pub fn backoff_ms(failures: u64, poll_ms: u64, retry_after_s: Option<u64>) -> u64 {
+    let wait = poll_ms
+    for _ in 1..failures {
+        if wait < MAX_BACKOFF_MS { wait = wait * 2 }
+    }
+    wait = std.num.min(wait, std.num.max(MAX_BACKOFF_MS, poll_ms))
+    // A day is plenty, and keeps the multiplication in range.
+    let asked = std.num.min(retry_after_s ?? 0, 86_400) * 1_000
+    std.num.max(wait, asked)
+}
+
+/// How long until the next poll. While something plays that is `poll_ms`, or just after the track
+/// ends if that is sooner. While nothing does, waits double from `poll_ms` up to `idle_ms`.
+pub fn next_poll_ms(seen: Option<Seen>, idle_polls: u64, poll_ms: u64, idle_ms: u64) -> u64 {
+    if seen is .Some(s) {
+        let .Some(left) = s.left_ms else { return poll_ms }
+        return std.num.min(poll_ms, std.num.max(left + 500, 1_000))
+    }
+    let wait = poll_ms
+    for _ in 1..idle_polls {
+        if wait < idle_ms { wait = wait * 2 }
+    }
+    std.num.min(wait, std.num.max(idle_ms, poll_ms))
+}
+
+/// Turns polls into heartbeats.
+pub struct Recorder {
+    pub bucket_id: str
+    pub pulsetime: f64
+    /// The longest time between two polls that still says something about what happened in between.
+    priv max_gap_ns: i64
+    priv last: Option<Seen>
+    priv last_at: Option<std.time.Timestamp>
+}
+
+pub fn Recorder.new(bucket_id: str, poll_seconds: f64, idle_seconds: f64) -> Recorder {
+    let longest = if idle_seconds > poll_seconds { idle_seconds } else { poll_seconds }
+    // Longer than one poll, so heartbeats join; shorter than two, so a missed one leaves a gap.
+    Recorder {
+        bucket_id: bucket_id.clone()
+        pulsetime: poll_seconds * 1.5
+        max_gap_ns: (longest * 1.5 * 1_000_000_000.0).to_i64()
+        last: .None
+        last_at: .None
+    }
+}
+
+/// When `seen` began, if that was after the last poll. Playback that was resumed or skipped forward
+/// has more progress than that, and doesn't say when it began.
+priv fn Recorder.began(r: Recorder, seen: Seen, ts: std.time.Timestamp) -> Option<i64> {
+    let .Some(before) = r.last_at else { return .None }
+    let .Some(progress) = seen.progress_ms else { return .None }
+    let gap = ts.ns - before.ns
+    if gap < 0 || gap > r.max_gap_ns || progress > (gap / 1_000_000).to_u64() { return .None }
+    .Some(ts.ns - progress.to_i64() * 1_000_000)
+}
+
+/// Records what one poll saw at `ts`. Answers whether it differs from the poll before.
+pub fn Recorder.observe(
+    mut r: Recorder,
+    mut queue: aw_client.RequestQueue,
+    seen: Option<Seen>,
+    ts: std.time.Timestamp,
+) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    let was: Option<PlayingData> = if r.last is .Some(l) { .Some(l.data.clone()) } else { .None }
+    let is_now: Option<PlayingData> = if seen is .Some(s) { .Some(s.data.clone()) } else { .None }
+    let changed = is_now != was
+    let start = ts.ns
+    if changed && seen is .Some(s) {
+        if r.began(s, ts) is .Some(b) {
+            start = b
+            // The song before it played until then, or until its own end.
+            if r.last is .Some(l) && r.last_at is .Some(before) {
+                let ended = if l.left_ms is .Some(left) { std.num.min(b, before.ns + left.to_i64() * 1_000_000) } else { b }
+                if ended > before.ns {
+                    queue.heartbeat(r.bucket_id, aw_client.Event.from_data(std.time.Timestamp { ns: ended }, 0.0, l.data), r.pulsetime)?
+                }
+            }
+        }
+    }
+    // The queue holds the newest heartbeat back to merge it with the next one. When playback
+    // stops there is no next one.
+    if changed { queue.flush_pending()? }
+    if seen is .Some(s) {
+        let played = (ts.ns - start).to_f64() / 1_000_000_000.0
+        queue.heartbeat(r.bucket_id, aw_client.Event.from_data(std.time.Timestamp { ns: start }, played, s.data), r.pulsetime)?
+    }
+    r.last = seen.clone()
+    r.last_at = .Some(ts)
+    changed
+}
