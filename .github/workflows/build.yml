@@ -48,7 +48,11 @@ jobs:
 
       - name: Fetch packages
         # Clones Blood's repository, with a time limit of its own that a slow moment can hit.
-        run: for try in 1 2 3; do blood pkg fetch && exit 0; sleep 10; done; exit 1
+        run: |
+          # Blood unpacks AWS-LC with `tar`. Git Bash's own can't read the zip file; the one in Windows can.
+          if [ "$RUNNER_OS" = Windows ]; then PATH="/c/Windows/System32:$PATH"; fi
+          for try in 1 2 3; do blood pkg fetch && exit 0; sleep 10; done
+          exit 1
 
       - name: Check, lint and unit tests
         if: ${{ !matrix.target }}
