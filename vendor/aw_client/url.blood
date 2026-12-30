@@ -1,0 +1,92 @@
+namespace aw_client
+
+priv fn hex_upper(nibble: u8) -> u8 {
+    if nibble < 10 {
+        '0' + nibble
+    } else {
+        'A' + (nibble - 10)
+    }
+}
+
+priv fn is_unreserved_uri_byte(b: u8) -> bool {
+    let is_alpha = (b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z')
+    let is_digit = b >= '0' && b <= '9'
+    let is_mark = b == '-' || b == '.' || b == '_' || b == '~'
+    is_alpha || is_digit || is_mark
+}
+
+/// Percent-encode an ActivityWatch URL path segment or query value according to RFC 3986
+/// unreserved characters so bucket IDs or setting keys containing `/`, `?`, `#`, `%` or spaces
+/// stay within one segment.
+pub fn percent_encode(segment: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(segment.len())
+    for i in 0..segment.len() {
+        let b = segment.byte(i)
+        if is_unreserved_uri_byte(b) {
+            out.push_byte(b)
+        } else {
+            out.push_byte('%')
+            out.push_byte(hex_upper(b >> 4u8))
+            out.push_byte(hex_upper(b & 15u8))
+        }
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+priv fn ascii_lower_byte(b: u8) -> u8 {
+    if b >= 'A' && b <= 'Z' {
+        b + 32
+    } else {
+        b
+    }
+}
+
+priv fn eq_ignore_ascii_case(a: str, b: str) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() {
+        if ascii_lower_byte(a.byte(i)) != ascii_lower_byte(b.byte(i)) {
+            return false
+        }
+    }
+    true
+}
+
+/// Normalize `"localhost"` (case-insensitive) to `"127.0.0.1"`, matching `aw-client-rust`
+/// and `aw-client-python` single-instance lock naming and IPv4 loopback dialing.
+pub fn normalize_host(host: str) -> str {
+    let trimmed = host.trim()
+    if eq_ignore_ascii_case(trimmed, "localhost") {
+        "127.0.0.1"
+    } else {
+        trimmed
+    }
+}
+
+/// Build an `/api/0/...` URL from `base_url`, raw path `segments` (each percent-encoded,
+/// except an intentionally empty trailing segment `""` which emits a trailing `/`),
+/// and optional `(key, value)` query parameters.
+pub fn build_api_url(base_url: str, segments: [str], query_params: [(str, str)]) -> str {
+    let out = std.bytes.Bytes.with_capacity(base_url.len() + 32)
+    out.push_str(base_url)
+    out.push_str("/api/0")
+    for seg in segments {
+        out.push_byte('/')
+        if !seg.is_empty() {
+            out.push_str(percent_encode(seg))
+        }
+    }
+    if query_params.len() > 0 {
+        for i in 0..query_params.len() {
+            if i == 0 {
+                out.push_byte('?')
+            } else {
+                out.push_byte('&')
+            }
+            let pair = query_params[i]
+            out.push_str(percent_encode(pair.0))
+            out.push_byte('=')
+            out.push_str(percent_encode(pair.1))
+        }
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}

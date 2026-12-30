@@ -1,0 +1,92 @@
+namespace aw_client
+
+test "SingleInstance normalizes localhost and prevents duplicate concurrent watchers" {
+    provide { std.sys.MemFs } {
+        let lock1 = SingleInstance.acquire_in("/locks", "aw-watcher-afk", "LOCALHOST", 5600)?
+        assert lock1.path() == "/locks/aw-watcher-afk-at-127.0.0.1-on-5600"
+
+        let dup = try SingleInstance.acquire_in("/locks", "aw-watcher-afk", "127.0.0.1", 5600)
+        match move dup {
+            .Ok(unexpected) => {
+                SingleInstance.close(move unexpected)
+                assert false
+            }
+            .Err(err) => {
+                assert err == LockError.AlreadyRunning { name: "aw-watcher-afk-at-127.0.0.1-on-5600" }
+            }
+        }
+
+        SingleInstance.close(move lock1)
+
+        let lock2 = SingleInstance.acquire_in("/locks", "aw-watcher-afk", "127.0.0.1", 5600)?
+        SingleInstance.close(move lock2)
+    }
+}
+
+test "AwClient handles 304 bucket creation, 404 single-event lookup, and queries" {
+    provide {
+        http.Client.Stub(.empty()),
+        std.sys.MemFs,
+        std.sys.Clock.Fixed,
+        std.sys.Env.Test,
+    } {
+        std.sys.Env.Test.set_hostname("devbox")
+
+        let client = AwClient.local("aw-watcher-window", true)?
+        assert client.base_url == "http://127.0.0.1:5666"
+        assert client.default_bucket_id() == "aw-watcher-window_devbox"
+
+        // 304 Not Modified on existing bucket must succeed idempotently.
+        http.ClientStubCtrl.on_post("/api/0/buckets/aw-watcher-window_devbox", 304, "")
+        client.create_bucket_simple("aw-watcher-window_devbox", EVENT_TYPE_WINDOW)?
+
+        // 404 on single event returns .None, whereas 200 decodes the event.
+        http.ClientStubCtrl.on_get("/api/0/buckets/aw-watcher-window_devbox/events/99", 404, r#"{"message":"not found"}"#)
+        assert client.get_event("aw-watcher-window_devbox", 99)? == .None
+
+        http.ClientStubCtrl.on_get(
+            "/api/0/buckets/aw-watcher-window_devbox/events/1",
+            200,
+            r#"{"id":1,"timestamp":"2026-01-15T10:30:00Z","duration":5.0,"data":{"app":"Terminal","title":"blood test"}}"#,
+        )
+        let got = client.get_event("aw-watcher-window_devbox", 1)?
+        assert got is .Some(_)
+
+        // Query endpoint returns one Value element per timeperiod.
+        http.ClientStubCtrl.on_post("/api/0/query", 200, r#"[{"duration":42.0}]"#)
+        let p = TimePeriod {
+            start: std.time.Timestamp { ns: 0 }
+            stop: std.time.Timestamp { ns: 3_600 * 1_000_000_000 }
+        }
+        let qres = client.query("RETURN = [];", [p])?
+        assert qres.len() == 1
+    }
+}
+
+test "wait_for_start rejects non-ActivityWatch servers and HTTP 500 immediately" {
+    provide {
+        http.Client.Stub(.empty()),
+        std.sys.Clock.Fixed,
+        std.sys.Env.Test,
+    } {
+        std.sys.Env.Test.set_hostname("devbox")
+        let client = AwClient.local("aw-watcher-afk", true)?
+
+        http.ClientStubCtrl.on_get("/api/0/info", 200, r#"{"status":"wrong-service"}"#)
+        let wrong = try client.wait_for_start(5_000)
+        assert wrong is .Err(AwError.UnexpectedServer { .. })
+    }
+
+    provide {
+        http.Client.Stub(.empty()),
+        std.sys.Clock.Fixed,
+        std.sys.Env.Test,
+    } {
+        std.sys.Env.Test.set_hostname("devbox")
+        let client = AwClient.local("aw-watcher-afk", true)?
+
+        http.ClientStubCtrl.on_get("/api/0/info", 500, r#"{"message":"boom"}"#)
+        let err500 = try client.wait_for_start(5_000)
+        assert err500 is .Err(AwError.Status { status: 500, .. })
+    }
+}

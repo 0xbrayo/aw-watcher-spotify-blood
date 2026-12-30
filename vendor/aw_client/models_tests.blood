@@ -1,0 +1,95 @@
+namespace aw_client
+
+test "event and bucket wire JSON matches ActivityWatch schema" {
+    let raw_event = r#"{"timestamp":"2026-01-15T10:30:00Z","data":{"app":"Firefox","title":"GitHub"}}"#
+    let decoded = std.json.decode<Event>(raw_event)?
+    assert decoded.id == .None
+    assert decoded.duration == 0.0
+    let win = decoded.decode_data<WindowData>()?
+    assert win == WindowData { app: "Firefox", title: "GitHub" }
+
+    let reencoded = std.json.encode(decoded)
+    assert !reencoded.contains("\"id\"")
+
+    let bucket = Bucket {
+        id: "aw-watcher-window_mac"
+        bucket_type: EVENT_TYPE_WINDOW
+        client: "aw-watcher-window"
+        hostname: "mac"
+    }
+    let bucket_json = std.json.encode(bucket)
+    assert bucket_json.contains("\"type\":\"currentwindow\"")
+    assert !bucket_json.contains("\"events\"")
+    let roundtrip = std.json.decode<Bucket>(bucket_json)?
+    assert roundtrip.bucket_type == "currentwindow"
+    assert roundtrip.id == "aw-watcher-window_mac"
+}
+
+test "heartbeat_merge combines matching data within pulsetime regardless of key order" {
+    let t0 = std.time.Timestamp { ns: 1_700_000_000 * 1_000_000_000 }
+    let t1 = std.time.Timestamp { ns: (1_700_000_000 + 4) * 1_000_000_000 }
+    let t_far = std.time.Timestamp { ns: (1_700_000_000 + 20) * 1_000_000_000 }
+
+    let ev1 = Event {
+        timestamp: std.time.format_rfc3339(t0)
+        duration: 1.0
+        data: r#"{"app":"Code","title":"main.blood"}"#
+    }
+    let ev2 = Event {
+        timestamp: std.time.format_rfc3339(t1)
+        duration: 2.0
+        data: r#"{ "title": "main.blood", "app": "Code" }"#
+    }
+
+    let merged_opt = heartbeat_merge(ev1, ev2, 5.0)
+    assert merged_opt is .Some(_)
+    let .Some(merged) = merged_opt else { fail std.NotFound {} }
+    assert merged.timestamp == ev1.timestamp
+    assert merged.duration == 6.0
+
+    // Gap (3s after ev1 end) exceeds pulsetime 1.0s -> must not merge.
+    assert heartbeat_merge(ev1, ev2, 1.0) == .None
+
+    // Different payload -> must not merge.
+    let ev_diff = Event {
+        timestamp: std.time.format_rfc3339(t1)
+        duration: 1.0
+        data: r#"{"app":"Terminal","title":"zsh"}"#
+    }
+    assert heartbeat_merge(ev1, ev_diff, 10.0) == .None
+
+    // Far future beyond pulsetime -> must not merge.
+    let ev_far = Event {
+        timestamp: std.time.format_rfc3339(t_far)
+        duration: 0.0
+        data: ev1.data.clone()
+    }
+    assert heartbeat_merge(ev1, ev_far, 10.0) == .None
+}
+
+test "heartbeat_merge span invariant holds across generated intervals" (seed: u64, mut random: std.Tape) {
+    let _ = seed
+    let base_s: i64 = 1_700_000_000
+    let dur1_s = random.pick(30)
+    let gap_s = random.pick(40)
+    let dur2_s = random.pick(30)
+    let pulse_s = random.pick(40)
+
+    let t1 = std.time.Timestamp { ns: base_s * 1_000_000_000 }
+    let t2_s = base_s + dur1_s.to_i64() + gap_s.to_i64()
+    let t2 = std.time.Timestamp { ns: t2_s * 1_000_000_000 }
+
+    let e1 = Event.from_data(t1, dur1_s.to_f64(), AfkData { status: "not-afk" })
+    let e2 = Event.from_data(t2, dur2_s.to_f64(), AfkData { status: "not-afk" })
+
+    let res = heartbeat_merge(e1, e2, pulse_s.to_f64())
+    if gap_s <= pulse_s {
+        let expected_dur = (dur1_s + gap_s + dur2_s).to_f64()
+        assert res is .Some(_)
+        if res is .Some(m) {
+            assert m.duration == expected_dur
+        }
+    } else {
+        assert res == .None
+    }
+}

@@ -1,0 +1,477 @@
+namespace aw_client
+
+/// Errors raised when opening or locking an offline `RequestQueue`.
+@derive(Eq, Show)
+pub enum QueueError {
+    Locked { path: str }
+    NoStateDir
+    Io { detail: str }
+}
+
+/// Outcome of one `RequestQueue.drain` pass against `aw-server`.
+@derive(Copy, Eq, Show)
+pub struct DrainReport {
+    pub delivered: u64
+    pub dropped: u64
+    pub remaining: u64
+    pub connected: bool
+}
+
+/// One JSONL entry persisted in the offline queue file.
+@derive(std.Json, Eq, Show)
+pub struct QueuedHeartbeat {
+    pub bucket_id: str
+    @std.Json(omit_empty: true)
+    pub bucket_type: Option<str> = .None
+    pub pulsetime: f64
+    pub event: Event
+}
+
+@derive(Eq, Show)
+priv struct PendingHeartbeat {
+    event: Event
+    pulsetime: f64
+}
+
+/// Default queue JSONL path under `<state_dir>/activitywatch/aw-client/queues/<name>[.testing].jsonl`
+/// (falling back to `<cache_dir>` when `<state_dir>` is unavailable on the host OS).
+pub fn default_queue_path(client_name: str, testing: bool) -> Option<str> needs { std.sys.Env } {
+    let base_opt = match std.sys.state_dir() {
+        .Some(dir) => Option.Some(dir)
+        .None => std.sys.cache_dir()
+    }
+    let .Some(root) = base_opt else { return .None }
+    let aw_dir = std.path.join(root, "activitywatch")
+    let client_dir = std.path.join(aw_dir, "aw-client")
+    let queues_dir = std.path.join(client_dir, "queues")
+    let suffix = if testing { ".testing.jsonl" } else { ".jsonl" }
+    .Some(std.path.join(queues_dir, "$client_name$suffix"))
+}
+
+/// Linear offline heartbeat queue matching `aw-client-rust` / `aw-client-python` (`queued=True`).
+/// Consecutive identical heartbeats are pre-merged in memory up to `commit_interval` seconds before
+/// appending to the durable `.jsonl` file, and `RequestQueue.close(move q)` guarantees pending
+/// in-memory heartbeats are flushed to disk on exit.
+pub linear struct RequestQueue {
+    priv client: AwClient
+    priv queue_path: str
+    priv offset_path: str
+    priv lock_fd: std.os.Fd
+    priv commit_interval: f64
+    priv connected: bool
+    priv buckets_synced: bool
+    priv bucket_types: Map<str, str>
+    priv rejected_buckets: Map<str, bool>
+    priv pending: Map<str, PendingHeartbeat>
+    priv pending_order: Vec<str>
+    priv items: Vec<QueuedHeartbeat>
+    priv head_idx: u64
+    priv base_offset: u64
+}
+
+priv fn read_offset_file(offset_path: str) -> u64 needs { std.sys.Fs } {
+    let text = std.sys.Fs.read_text(offset_path) catch {
+        std.sys.IoError { .. } => return 0
+        std.Malformed { .. } => return 0
+    }
+    std.num.parse_u64(text.trim()) catch {
+        std.Malformed { .. } => 0
+        std.Overflow { .. } => 0
+    }
+}
+
+priv fn write_offset_file(offset_path: str, offset: u64) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let line = "$offset\n"
+    std.sys.Fs.write_atomic(offset_path, std.bytes.of_str(line).view_of())?
+}
+
+priv fn compact_queue_files(queue_path: str, offset_path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(queue_path, .Truncate)?
+    std.sys.Fs.sync(fd, .Ordered) catch {
+        e => {
+            std.sys.Fs.close_quiet(move fd)
+            fail e
+        }
+    }
+    std.sys.Fs.close(move fd)?
+    write_offset_file(offset_path, 0)?
+}
+
+priv fn append_queued_item_to_disk(
+    queue_path: str,
+    item: QueuedHeartbeat,
+) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let encoded = std.json.encode(item)
+    let buf = std.bytes.Bytes.with_capacity(encoded.len() + 1)
+    buf.push_str(encoded)
+    buf.push_byte('\n')
+    let fd = std.sys.Fs.open(queue_path, .Append)?
+    try {
+        std.sys.Fs.write_all(fd, buf)?
+        std.sys.Fs.sync(fd, .Ordered)?
+    } catch {
+        e => {
+            std.sys.Fs.close_quiet(move fd)
+            fail e
+        }
+    }
+    std.sys.Fs.close(move fd)?
+}
+
+/// Open an offline `RequestQueue` backed by `queue_path` (with sibling `<queue_path>.offset`
+/// and `<queue_path>.lock`). Replays any undelivered entries from a previous run.
+pub fn RequestQueue.open_at(
+    client: AwClient,
+    queue_path: str,
+    commit_interval: f64,
+) -> RequestQueue needs { std.sys.Fs } fails { QueueError } {
+    let parent = std.path.parent(queue_path) ?? ""
+    if !parent.is_empty() {
+        std.sys.Fs.make_dir_all(parent) catch {
+            e => fail QueueError.Io { detail: "failed to create queue dir $parent: ${e.kind.message()}" }
+        }
+    }
+    let lock_path = "$queue_path.lock"
+    let offset_path = "$queue_path.offset"
+    let lock_fd = std.sys.Fs.open(lock_path, .ReadWriteCreate) catch {
+        e => fail QueueError.Io { detail: "failed to open queue lock $lock_path: ${e.kind.message()}" }
+    }
+    try {
+        std.sys.Fs.lock(lock_fd, .ExclusiveNonBlocking)?
+    } catch {
+        e => {
+            std.sys.Fs.close_quiet(move lock_fd)
+            if e.kind is .WouldBlock {
+                fail QueueError.Locked { path: queue_path.clone() }
+            }
+            fail QueueError.Io { detail: "failed to lock $lock_path: ${e.kind.message()}" }
+        }
+    }
+
+    let delivered_lines = read_offset_file(offset_path)
+    let items: Vec<QueuedHeartbeat> = []
+    let bucket_types = Map.new<str, str>()
+    let line_no: u64 = 0
+    if std.sys.Fs.exists(queue_path) ?? false {
+        let read_res: Option<str> = try std.sys.Fs.read_text(queue_path)
+        if read_res is .Some(raw) {
+            if !raw.is_empty() {
+                let lines = raw.lines()
+                for line in lines {
+                    let trimmed = line.trim()
+                    if !trimmed.is_empty() {
+                        if line_no >= delivered_lines {
+                            let parsed = try std.json.decode<QueuedHeartbeat>(trimmed)
+                            if parsed is .Ok(entry) {
+                                if entry.bucket_type is .Some(btype) && !btype.is_empty() {
+                                    bucket_types.insert(entry.bucket_id.clone(), btype.clone())
+                                }
+                                items.push(entry)
+                            }
+                        }
+                        line_no += 1
+                    }
+                }
+            }
+        }
+    }
+
+    let base_offset: u64 = if items.is_empty() {
+        if line_no > 0 || delivered_lines > 0 {
+            let compacted = (try compact_queue_files(queue_path, offset_path)).is_ok()
+            let _ = compacted
+        }
+        0
+    } else if delivered_lines <= line_no {
+        delivered_lines
+    } else {
+        line_no
+    }
+
+    let safe_interval = if commit_interval < 0.0 || commit_interval.is_nan() { 0.0 } else { commit_interval }
+
+    RequestQueue {
+        client: client.clone()
+        queue_path: queue_path.clone()
+        offset_path
+        lock_fd
+        commit_interval: safe_interval
+        connected: false
+        buckets_synced: false
+        bucket_types
+        rejected_buckets: Map.new()
+        pending: Map.new()
+        pending_order: []
+        items
+        head_idx: 0
+        base_offset
+    }
+}
+
+/// Open the default offline `RequestQueue` for `client`.
+pub fn RequestQueue.open(
+    client: AwClient,
+    testing: bool,
+) -> RequestQueue needs { std.sys.Env, std.sys.Fs } fails { QueueError } {
+    let .Some(path) = default_queue_path(client.name, testing) else {
+        fail QueueError.NoStateDir
+    }
+    let interval = if testing { DEFAULT_COMMIT_INTERVAL_TESTING } else { DEFAULT_COMMIT_INTERVAL }
+    RequestQueue.open_at(client, path, interval)?
+}
+
+/// Override the pre-merge `commit_interval` (in seconds; `0.0` commits every heartbeat immediately).
+pub fn RequestQueue.set_commit_interval(mut q: RequestQueue, seconds: f64) {
+    if !seconds.is_nan() && seconds >= 0.0 {
+        q.commit_interval = seconds
+    }
+}
+
+/// Number of heartbeats currently persisted and awaiting delivery to `aw-server`.
+pub fn RequestQueue.queued_count(q: RequestQueue) -> u64 {
+    if q.items.len() >= q.head_idx {
+        q.items.len() - q.head_idx
+    } else {
+        0
+    }
+}
+
+/// Number of buckets with an in-memory pre-merged heartbeat not yet committed to disk.
+pub fn RequestQueue.pending_count(q: RequestQueue) -> u64 {
+    q.pending.len()
+}
+
+/// Register a bucket to be idempotently created on every (re)connect and automatically
+/// recreated if `aw-server` responds `404` during delivery.
+pub fn RequestQueue.register_bucket(mut q: RequestQueue, bucket_id: str, bucket_type: str) {
+    q.bucket_types.insert(bucket_id.clone(), bucket_type.clone())
+    let _ = q.rejected_buckets.remove(bucket_id)
+    q.buckets_synced = false
+}
+
+priv fn enqueue_persisted(
+    mut q: RequestQueue,
+    bucket_id: str,
+    event: Event,
+    pulsetime: f64,
+) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let btype = q.bucket_types.get_cloned_str(bucket_id)
+    let item = QueuedHeartbeat {
+        bucket_id: bucket_id.clone()
+        bucket_type: btype
+        pulsetime
+        event: event.clone()
+    }
+    append_queued_item_to_disk(q.queue_path, item)?
+    q.items.push(item)
+}
+
+priv fn remember_pending(mut q: RequestQueue, bucket_id: str, move pending_hb: PendingHeartbeat) {
+    // An ID stays in `pending_order` after its heartbeat is persisted, so check the order itself.
+    if !q.pending_order.contains(bucket_id) {
+        q.pending_order.push(bucket_id.clone())
+    }
+    q.pending.insert(bucket_id.clone(), move pending_hb)
+}
+
+/// Submit a heartbeat through the pre-merging offline queue.
+/// Consecutive compatible heartbeats merge in memory until `merged.duration >= commit_interval`
+/// or the payload changes, at which point the merged event is synced to the `.jsonl` log.
+pub fn RequestQueue.heartbeat(
+    mut q: RequestQueue,
+    bucket_id: str,
+    event: Event,
+    pulsetime: f64,
+) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if q.pending.remove(bucket_id) is .Some(prev) {
+        if heartbeat_merge(prev.event, event, pulsetime) is .Some(merged) {
+            if merged.duration >= q.commit_interval {
+                enqueue_persisted(mut q, bucket_id, merged, pulsetime)?
+            } else {
+                q.pending.insert(bucket_id.clone(), PendingHeartbeat { event: merged, pulsetime })
+            }
+            return
+        }
+        // Payload changed or gap exceeded pulsetime: flush previous merged event first.
+        enqueue_persisted(mut q, bucket_id, prev.event, prev.pulsetime)?
+    }
+
+    if event.duration >= q.commit_interval {
+        enqueue_persisted(mut q, bucket_id, event, pulsetime)?
+    } else {
+        remember_pending(mut q, bucket_id, move PendingHeartbeat { event: event.clone(), pulsetime })
+    }
+}
+
+/// Flush all in-memory pre-merged heartbeats to the durable `.jsonl` file immediately.
+pub fn RequestQueue.flush_pending(mut q: RequestQueue) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let order = std.mem.replace(mut q.pending_order, [])
+    for bucket_id in order {
+        if q.pending.remove(bucket_id) is .Some(prev) {
+            enqueue_persisted(mut q, bucket_id, prev.event, prev.pulsetime)?
+        }
+    }
+}
+
+priv fn sync_registered_buckets(mut q: RequestQueue) -> bool needs { http.Client } {
+    if q.buckets_synced {
+        return true
+    }
+    let entries = q.bucket_types.entries()
+    if entries.is_empty() {
+        let ping = try q.client.get_info()
+        match move ping {
+            .Ok(_) => {
+                q.connected = true
+                q.buckets_synced = true
+                return true
+            }
+            .Err(err) => {
+                if err.is_retryable() {
+                    q.connected = false
+                    return false
+                }
+                q.connected = true
+                q.buckets_synced = true
+                return true
+            }
+        }
+    }
+    for pair in entries {
+        let bucket_id = pair.0
+        let bucket_type = pair.1
+        if !q.rejected_buckets.contains_str(bucket_id) {
+            let res = try q.client.create_bucket_simple(bucket_id, bucket_type)
+            if res is .Err(err) {
+                if err.is_retryable() {
+                    q.connected = false
+                    return false
+                }
+                q.rejected_buckets.insert(bucket_id.clone(), true)
+            }
+        }
+    }
+    q.connected = true
+    q.buckets_synced = true
+    true
+}
+
+/// Attempt to deliver all queued heartbeats to `aw-server` in FIFO order.
+/// Stops cleanly on transient network/5xx errors without losing queued items,
+/// recreates missing (`404`) buckets when their `bucket_type` is known,
+/// and compacts the `.jsonl` + `.offset` files once caught up.
+pub fn RequestQueue.drain(
+    mut q: RequestQueue,
+) -> DrainReport needs { http.Client, std.sys.Fs } fails { std.sys.IoError } {
+    let delivered: u64 = 0
+    let dropped: u64 = 0
+
+    if q.queued_count() == 0 && q.buckets_synced {
+        return DrainReport { delivered: 0, dropped: 0, remaining: 0, connected: q.connected }
+    }
+
+    if !sync_registered_buckets(mut q) {
+        return DrainReport {
+            delivered: 0
+            dropped: 0
+            remaining: q.queued_count()
+            connected: false
+        }
+    }
+
+    while q.head_idx < q.items.len() {
+        let item = q.items[q.head_idx].clone()
+        if q.rejected_buckets.contains_str(item.bucket_id) {
+            q.head_idx += 1
+            dropped += 1
+            write_offset_file(q.offset_path, q.base_offset + q.head_idx)?
+        } else {
+            let send_res = try q.client.heartbeat(item.bucket_id, item.event, item.pulsetime)
+            match move send_res {
+                .Ok(_) => {
+                    q.head_idx += 1
+                    delivered += 1
+                    write_offset_file(q.offset_path, q.base_offset + q.head_idx)?
+                }
+                .Err(err) => {
+                    if err is .Status { status: 404, .. } && item.bucket_type is .Some(btype) && !btype.is_empty() {
+                        let recreate = try q.client.create_bucket_simple(item.bucket_id, btype)
+                        match move recreate {
+                            .Ok(_) => {
+                                let retry = try q.client.heartbeat(item.bucket_id, item.event, item.pulsetime)
+                                match move retry {
+                                    .Ok(_) => {
+                                        q.head_idx += 1
+                                        delivered += 1
+                                        write_offset_file(q.offset_path, q.base_offset + q.head_idx)?
+                                    }
+                                    .Err(retry_err) => {
+                                        if retry_err.is_retryable() {
+                                            q.connected = false
+                                            q.buckets_synced = false
+                                            break
+                                        }
+                                        q.head_idx += 1
+                                        dropped += 1
+                                        write_offset_file(q.offset_path, q.base_offset + q.head_idx)?
+                                    }
+                                }
+                            }
+                            .Err(rec_err) => {
+                                if rec_err.is_retryable() {
+                                    q.connected = false
+                                    q.buckets_synced = false
+                                    break
+                                }
+                                q.rejected_buckets.insert(item.bucket_id, true)
+                                q.head_idx += 1
+                                dropped += 1
+                                write_offset_file(q.offset_path, q.base_offset + q.head_idx)?
+                            }
+                        }
+                    } else if err.is_retryable() {
+                        q.connected = false
+                        q.buckets_synced = false
+                        break
+                    } else {
+                        q.head_idx += 1
+                        dropped += 1
+                        write_offset_file(q.offset_path, q.base_offset + q.head_idx)?
+                    }
+                }
+            }
+        }
+    }
+
+    if q.head_idx >= q.items.len() && q.items.len() > 0 {
+        q.items.clear()
+        q.head_idx = 0
+        q.base_offset = 0
+        compact_queue_files(q.queue_path, q.offset_path)?
+    }
+
+    DrainReport {
+        delivered
+        dropped
+        remaining: q.queued_count()
+        connected: q.connected
+    }
+}
+
+/// Flush pending in-memory pre-merged heartbeats to disk and release the queue file lock.
+pub fn RequestQueue.close(move q: RequestQueue) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let flush_err = try q.flush_pending()
+    let RequestQueue { lock_fd, .. } = move q
+    let unlocked = (try std.sys.Fs.lock(lock_fd, .Unlock)).is_ok()
+    let _ = unlocked
+    std.sys.Fs.close_quiet(move lock_fd)
+    if flush_err is .Err(e) {
+        fail e
+    }
+}
+
+/// Best-effort `defer`-friendly close that flushes pending heartbeats and releases the lock without failing.
+pub fn RequestQueue.close_quiet(move q: RequestQueue) needs { std.sys.Fs } {
+    let ok = (try RequestQueue.close(move q)).is_ok()
+    let _ = ok
+}

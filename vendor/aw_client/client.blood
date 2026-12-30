@@ -1,0 +1,522 @@
+namespace aw_client
+
+pub const DEFAULT_TIMEOUT_MS: u64 = 30_000
+
+/// Typed ActivityWatch client failure.
+@derive(Eq, Show)
+pub enum AwError {
+    InvalidConfig { detail: str }
+    Transport { detail: str, retryable: bool }
+    Status { status: u16, body: str }
+    Decode { detail: str }
+    Timeout { wait_ms: u64 }
+    UnexpectedServer { detail: str }
+}
+
+/// Whether a failed request is transient and safe for `wait_for_start` or `RequestQueue` to retry.
+pub fn AwError.is_retryable(err: AwError) -> bool {
+    match err {
+        .Transport { retryable, .. } => retryable
+        .Status { status, .. } => {
+            status == 408 || status == 425 || status == 429 || (status >= 500 && status <= 599)
+        }
+        .Timeout { .. } => true
+        _ => false
+    }
+}
+
+@derive(std.Json)
+priv struct QueryPayload {
+    query: Vec<str>
+    timeperiods: Vec<str>
+}
+
+@derive(std.Json)
+priv struct DeleteManyPayload {
+    ids: Vec<i64>
+}
+
+/// ActivityWatch HTTP REST client. All network calls are mediated through Blood's
+/// `http.Client` service (`needs { http.Client }`), allowing production callers to wire
+/// `ClientFetch` / `http.Client.Reactor` and tests to wire `http.Client.Stub` with zero sockets.
+@derive(Eq, Show)
+pub struct AwClient {
+    pub base_url: str
+    pub host: str
+    pub port: u16
+    pub name: str
+    pub hostname: str
+    pub api_key: Option<str> = .None
+    pub timeout_ms: u64 = DEFAULT_TIMEOUT_MS
+}
+
+/// Transport policy permitting cleartext HTTP and `127.0.0.1` loopback for local `aw-server`.
+pub fn AwClient.live_fetch_config() -> http.ClientFetchConfig {
+    http.ClientFetchConfig {
+        allow_http: true
+        allow_private_ips: true
+    }
+}
+
+/// Transport policy for pooled `http.Client.Reactor` connections to local `aw-server`.
+pub fn AwClient.live_reactor_config() -> http.ClientReactorConfig {
+    http.ClientReactorConfig.default()
+        .with_allow_http(true)
+        .with_allow_private_ips(true)
+}
+
+priv fn resolve_local_hostname() -> str needs { std.sys.Env } {
+    std.sys.Env.hostname() catch { std.sys.IoError { .. } => "unknown" }
+}
+
+/// Create an `AwClient` with explicit protocol, host, port, client name, hostname, API key, and timeout.
+pub fn AwClient.with_options(
+    protocol: str,
+    host: str,
+    port: u16,
+    name: str,
+    hostname: str,
+    api_key: Option<str>,
+    timeout_ms: u64,
+) -> AwClient fails { AwError } {
+    if protocol != "http" && protocol != "https" {
+        fail AwError.InvalidConfig { detail: "unsupported protocol '$protocol', expected 'http' or 'https'" }
+    }
+    let norm_host = normalize_host(host)
+    if norm_host.is_empty() {
+        fail AwError.InvalidConfig { detail: "host cannot be empty" }
+    }
+    if port == 0 {
+        fail AwError.InvalidConfig { detail: "port cannot be 0" }
+    }
+    if name.trim().is_empty() {
+        fail AwError.InvalidConfig { detail: "client name cannot be empty" }
+    }
+    let base_url = "$protocol://$norm_host:$port"
+    AwClient {
+        base_url
+        host: norm_host.clone()
+        port
+        name: name.clone()
+        hostname: hostname.clone()
+        api_key: api_key.clone()
+        timeout_ms
+    }
+}
+
+/// Connect over HTTP to `host:port` using the machine's hostname from `std.sys.Env`.
+pub fn AwClient.new(
+    host: str,
+    port: u16,
+    name: str,
+) -> AwClient needs { std.sys.Env } fails { AwError } {
+    AwClient.with_options("http", host, port, name, resolve_local_hostname(), .None, DEFAULT_TIMEOUT_MS)?
+}
+
+/// Connect to the local testing server (`127.0.0.1:5666`) or production server (`127.0.0.1:5600`).
+pub fn AwClient.local(name: str, testing: bool) -> AwClient needs { std.sys.Env } fails { AwError } {
+    let port: u16 = if testing { DEFAULT_PORT_TESTING } else { DEFAULT_PORT }
+    AwClient.new(DEFAULT_HOSTNAME, port, name)?
+}
+
+/// Build an `AwClient` from `aw-client.toml` (falling back to defaults if absent).
+pub fn AwClient.from_config(
+    name: str,
+    testing: bool,
+    api_key: Option<str>,
+) -> AwClient needs { std.sys.Env, std.sys.Fs } fails { AwError } {
+    let cfg = load_config(testing)
+    AwClient.with_options("http", cfg.hostname, cfg.port, name, resolve_local_hostname(), api_key, DEFAULT_TIMEOUT_MS)?
+}
+
+/// Canonical bucket ID `<client_name>_<hostname>` for single-bucket watchers.
+pub fn AwClient.default_bucket_id(c: AwClient) -> str {
+    "${c.name}_${c.hostname}"
+}
+
+priv fn map_client_error(err: http.ClientError) -> AwError {
+    let retryable = err.is_retryable()
+    match err {
+        .Request { url, kind, .. } => {
+            AwError.Transport { detail: "$url: $kind", retryable }
+        }
+        .Response { status, body, .. } => {
+            let text = std.text.from_utf8_lossy(body.view_of())
+            AwError.Status { status, body: text }
+        }
+    }
+}
+
+priv fn prepare_request(c: AwClient, move req: http.ClientRequest, timeout_ms: u64) -> http.ClientRequest fails { AwError } {
+    let timed = req.with_timeout(http.ClientTimeout {
+        connect_ms: timeout_ms
+        headers_ms: timeout_ms
+        total_ms: timeout_ms
+        idle_ms: timeout_ms
+    })
+    if c.api_key is .Some(token) {
+        if !token.is_empty() {
+            return timed.with_bearer(token) catch {
+                _err => fail AwError.InvalidConfig { detail: "invalid characters in api_key" }
+            }
+        }
+    }
+    timed
+}
+
+priv fn send_raw(c: AwClient, move req: http.ClientRequest, timeout_ms: u64) -> http.ClientResponse needs { http.Client } fails { AwError } {
+    let prepared = prepare_request(c, move req, timeout_ms)?
+    http.Client.execute(prepared) catch { e => fail map_client_error(e) }
+}
+
+priv fn ensure_status_ok(move resp: http.ClientResponse, allow_not_modified: bool) -> http.ClientResponse fails { AwError } {
+    if (resp.status >= 200 && resp.status <= 299) || (allow_not_modified && resp.status == 304) {
+        return resp
+    }
+    let body_text = std.text.from_utf8_lossy(resp.body.view_of())
+    fail AwError.Status { status: resp.status, body: body_text }
+}
+
+priv fn decode_response_json<T: std.Json>(resp: http.ClientResponse) -> T fails { AwError } {
+    std.json.decode_bytes<T>(resp.body.view_of()) catch {
+        b => fail AwError.Decode { detail: b.format_in(resp.body.view_of()) }
+    }
+}
+
+/// Fetch server metadata from `GET /api/0/info`.
+pub fn AwClient.get_info(c: AwClient) -> Info needs { http.Client } fails { AwError } {
+    let url = build_api_url(c.base_url, ["info"], [])
+    let resp = send_raw(c, http.ClientRequest.get(url), c.timeout_ms)?
+    let ok_resp = ensure_status_ok(move resp, false)?
+    decode_response_json<Info>(ok_resp)?
+}
+
+/// Wait up to `max_wait_ms` for `GET /api/0/info` to respond with valid ActivityWatch `Info`.
+/// Retries connection/timeout failures with bounded exponential backoff (`100ms` -> `1000ms`),
+/// but fails immediately on HTTP status errors or non-ActivityWatch JSON bodies.
+pub fn AwClient.wait_for_start(
+    c: AwClient,
+    max_wait_ms: u64,
+) -> Info needs { http.Client, std.sys.Clock } fails { AwError } {
+    let url = build_api_url(c.base_url, ["info"], [])
+    let timer = std.time.Timer.start()
+    loop (delay_ms: u64 = 100) {
+        let elapsed = timer.elapsed_ms()
+        let attempt_budget = if delay_ms > 500 { delay_ms } else { 500 }
+        let res = try send_raw(c, http.ClientRequest.get(url), attempt_budget)
+        match move res {
+            .Ok(resp) => {
+                let ok_resp = ensure_status_ok(move resp, false)?
+                let info = std.json.decode_bytes<Info>(ok_resp.body.view_of()) catch {
+                    b => fail AwError.UnexpectedServer { detail: b.format_in(ok_resp.body.view_of()) }
+                }
+                if info.hostname.is_empty() || info.version.is_empty() {
+                    fail AwError.UnexpectedServer { detail: "missing required ActivityWatch Info fields (hostname/version)" }
+                }
+                return info
+            }
+            .Err(err) => {
+                if !err.is_retryable() {
+                    fail err
+                }
+            }
+        }
+        if elapsed >= max_wait_ms {
+            fail AwError.Timeout { wait_ms: max_wait_ms }
+        }
+        let remaining = max_wait_ms - elapsed
+        let sleep_ms = if delay_ms < remaining { delay_ms } else { remaining }
+        if sleep_ms > 0 {
+            std.time.sleep(std.time.millis(sleep_ms.to_i64()))
+        }
+        let doubled = delay_ms * 2
+        let next_delay = if doubled < 1_000 { doubled } else { 1_000 }
+        continue(next_delay)
+    }
+}
+
+/// List all buckets (`GET /api/0/buckets/`).
+pub fn AwClient.get_buckets(c: AwClient) -> Map<str, Bucket> needs { http.Client } fails { AwError } {
+    let url = build_api_url(c.base_url, ["buckets", ""], [])
+    let resp = ensure_status_ok(send_raw(c, http.ClientRequest.get(url), c.timeout_ms)?, false)?
+    decode_response_json<Map<str, Bucket>>(resp)?
+}
+
+/// Fetch one bucket's metadata (`GET /api/0/buckets/{id}`).
+pub fn AwClient.get_bucket(c: AwClient, bucket_id: str) -> Bucket needs { http.Client } fails { AwError } {
+    let url = build_api_url(c.base_url, ["buckets", bucket_id.clone()], [])
+    let resp = ensure_status_ok(send_raw(c, http.ClientRequest.get(url), c.timeout_ms)?, false)?
+    decode_response_json<Bucket>(resp)?
+}
+
+/// Create a bucket (`POST /api/0/buckets/{id}`). Accepts both `2xx` and `304 Not Modified`
+/// so watchers can safely call it on every startup.
+pub fn AwClient.create_bucket(c: AwClient, bucket: Bucket) needs { http.Client } fails { AwError } {
+    let url = build_api_url(c.base_url, ["buckets", bucket.id.clone()], [])
+    let req = http.ClientRequest.post(url).with_json(bucket)
+    let _ = ensure_status_ok(send_raw(c, move req, c.timeout_ms)?, true)?
+}
+
+/// Create a bucket using this client's `name` and `hostname`.
+pub fn AwClient.create_bucket_simple(
+    c: AwClient,
+    bucket_id: str,
+    bucket_type: str,
+) needs { http.Client } fails { AwError } {
+    let bucket = Bucket {
+        id: bucket_id.clone()
+        bucket_type: bucket_type.clone()
+        client: c.name.clone()
+        hostname: c.hostname.clone()
+    }
+    c.create_bucket(bucket)?
+}
+
+/// Delete a bucket and all of its events (`DELETE /api/0/buckets/{id}`).
+pub fn AwClient.delete_bucket(c: AwClient, bucket_id: str) needs { http.Client } fails { AwError } {
+    let url = build_api_url(c.base_url, ["buckets", bucket_id.clone()], [])
+    let _ = ensure_status_ok(send_raw(c, http.ClientRequest.delete(url), c.timeout_ms)?, false)?
+}
+
+/// Fetch events from `bucket_id` with optional `start`, `stop`, and `limit` filters.
+pub fn AwClient.get_events(
+    c: AwClient,
+    bucket_id: str,
+    start: Option<std.time.Timestamp>,
+    stop: Option<std.time.Timestamp>,
+    limit: Option<u64>,
+) -> Vec<Event> needs { http.Client } fails { AwError } {
+    let params: Vec<(str, str)> = []
+    if start is .Some(s) {
+        params.push(("start", std.time.format_rfc3339(s)))
+    }
+    if stop is .Some(e) {
+        params.push(("end", std.time.format_rfc3339(e)))
+    }
+    if limit is .Some(n) {
+        params.push(("limit", "$n"))
+    }
+    let url = build_api_url(c.base_url, ["buckets", bucket_id.clone(), "events"], params)
+    let resp = ensure_status_ok(send_raw(c, http.ClientRequest.get(url), c.timeout_ms)?, false)?
+    decode_response_json<Vec<Event>>(resp)?
+}
+
+/// Fetch a single event by ID (`GET /api/0/buckets/{id}/events/{event_id}`), returning `.None` on `404`.
+pub fn AwClient.get_event(
+    c: AwClient,
+    bucket_id: str,
+    event_id: i64,
+) -> Option<Event> needs { http.Client } fails { AwError } {
+    let url = build_api_url(c.base_url, ["buckets", bucket_id.clone(), "events", "$event_id"], [])
+    let resp = send_raw(c, http.ClientRequest.get(url), c.timeout_ms)?
+    if resp.status == 404 {
+        return .None
+    }
+    let ok_resp = ensure_status_ok(move resp, false)?
+    .Some(decode_response_json<Event>(ok_resp)?)
+}
+
+/// Count events in `bucket_id`, optionally bounded by `start` and `stop`.
+pub fn AwClient.get_event_count(
+    c: AwClient,
+    bucket_id: str,
+    start: Option<std.time.Timestamp>,
+    stop: Option<std.time.Timestamp>,
+) -> i64 needs { http.Client } fails { AwError } {
+    let params: Vec<(str, str)> = []
+    if start is .Some(s) {
+        params.push(("start", std.time.format_rfc3339(s)))
+    }
+    if stop is .Some(e) {
+        params.push(("end", std.time.format_rfc3339(e)))
+    }
+    let url = build_api_url(c.base_url, ["buckets", bucket_id.clone(), "events", "count"], params)
+    let resp = ensure_status_ok(send_raw(c, http.ClientRequest.get(url), c.timeout_ms)?, false)?
+    decode_response_json<i64>(resp)?
+}
+
+/// Batch-insert events into `bucket_id` (`POST /api/0/buckets/{id}/events`).
+pub fn AwClient.insert_events(
+    c: AwClient,
+    bucket_id: str,
+    events: Vec<Event>,
+) needs { http.Client } fails { AwError } {
+    let url = build_api_url(c.base_url, ["buckets", bucket_id.clone(), "events"], [])
+    let req = http.ClientRequest.post(url).with_json(events)
+    let _ = ensure_status_ok(send_raw(c, move req, c.timeout_ms)?, false)?
+}
+
+/// Insert a single event into `bucket_id`.
+pub fn AwClient.insert_event(
+    c: AwClient,
+    bucket_id: str,
+    event: Event,
+) needs { http.Client } fails { AwError } {
+    c.insert_events(bucket_id, [event.clone()])?
+}
+
+/// Send a heartbeat (`POST /api/0/buckets/{id}/heartbeat?pulsetime=<seconds>`).
+pub fn AwClient.heartbeat(
+    c: AwClient,
+    bucket_id: str,
+    event: Event,
+    pulsetime: f64,
+) needs { http.Client } fails { AwError } {
+    let url = build_api_url(c.base_url, ["buckets", bucket_id.clone(), "heartbeat"], [("pulsetime", "$pulsetime")])
+    let req = http.ClientRequest.post(url).with_json(event)
+    let _ = ensure_status_ok(send_raw(c, move req, c.timeout_ms)?, false)?
+}
+
+/// Send a strongly-typed watcher payload as a heartbeat at `ts`.
+pub fn AwClient.heartbeat_data<T: std.Json>(
+    c: AwClient,
+    bucket_id: str,
+    ts: std.time.Timestamp,
+    duration: f64,
+    payload: T,
+    pulsetime: f64,
+) needs { http.Client } fails { AwError } {
+    let ev = Event.from_data(ts, duration, payload)
+    c.heartbeat(bucket_id, ev, pulsetime)?
+}
+
+/// Delete one event by ID (`DELETE /api/0/buckets/{id}/events/{event_id}`).
+pub fn AwClient.delete_event(
+    c: AwClient,
+    bucket_id: str,
+    event_id: i64,
+) needs { http.Client } fails { AwError } {
+    let url = build_api_url(c.base_url, ["buckets", bucket_id.clone(), "events", "$event_id"], [])
+    let _ = ensure_status_ok(send_raw(c, http.ClientRequest.delete(url), c.timeout_ms)?, false)?
+}
+
+/// Delete multiple events in one request (`POST /api/0/buckets/{id}/events/delete`), returning the deleted count.
+pub fn AwClient.delete_events(
+    c: AwClient,
+    bucket_id: str,
+    event_ids: [i64],
+) -> u64 needs { http.Client } fails { AwError } {
+    let ids_vec: Vec<i64> = []
+    for id in event_ids {
+        ids_vec.push(id)
+    }
+    let url = build_api_url(c.base_url, ["buckets", bucket_id.clone(), "events", "delete"], [])
+    let req = http.ClientRequest.post(url).with_json(DeleteManyPayload { ids: ids_vec })
+    let resp = ensure_status_ok(send_raw(c, move req, c.timeout_ms)?, false)?
+    decode_response_json<u64>(resp)?
+}
+
+priv fn query_inner(
+    c: AwClient,
+    query_code: str,
+    timeperiods: [TimePeriod],
+    cache_name: Option<str>,
+) -> Vec<std.json.Value> needs { http.Client } fails { AwError } {
+    let params: Vec<(str, str)> = []
+    if cache_name is .Some(name) {
+        params.push(("name", name.clone()))
+        params.push(("cache", "1"))
+    }
+    let periods_str: Vec<str> = []
+    for p in timeperiods {
+        periods_str.push(p.format())
+    }
+    let payload = QueryPayload {
+        query: query_code.split("\n")
+        timeperiods: periods_str
+    }
+    let url = build_api_url(c.base_url, ["query"], params)
+    let req = http.ClientRequest.post(url).with_json(payload)
+    let resp = ensure_status_ok(send_raw(c, move req, c.timeout_ms)?, false)?
+    let root = std.json.Value.parse_bytes(resp.body.view_of()) catch {
+        b => fail AwError.Decode { detail: b.format_in(resp.body.view_of()) }
+    }
+    let .List { items } = root else {
+        fail AwError.Decode { detail: "expected JSON array from /api/0/query" }
+    }
+    let out: Vec<std.json.Value> = []
+    for i in 0..items.len() {
+        out.push(items[i].clone())
+    }
+    out
+}
+
+/// Execute an ActivityWatch Query2 script across `timeperiods` (`POST /api/0/query`).
+pub fn AwClient.query(
+    c: AwClient,
+    query_code: str,
+    timeperiods: [TimePeriod],
+) -> Vec<std.json.Value> needs { http.Client } fails { AwError } {
+    query_inner(c, query_code, timeperiods, .None)?
+}
+
+/// Execute an ActivityWatch Query2 script with `?name=<cache_name>&cache=1`.
+pub fn AwClient.query_cached(
+    c: AwClient,
+    query_code: str,
+    timeperiods: [TimePeriod],
+    cache_name: str,
+) -> Vec<std.json.Value> needs { http.Client } fails { AwError } {
+    query_inner(c, query_code, timeperiods, .Some(cache_name.clone()))?
+}
+
+/// Export all buckets and their events (`GET /api/0/export`).
+pub fn AwClient.export_all(c: AwClient) -> BucketsExport needs { http.Client } fails { AwError } {
+    let url = build_api_url(c.base_url, ["export"], [])
+    let resp = ensure_status_ok(send_raw(c, http.ClientRequest.get(url), c.timeout_ms)?, false)?
+    decode_response_json<BucketsExport>(resp)?
+}
+
+/// Export a single bucket and its events (`GET /api/0/buckets/{id}/export`).
+pub fn AwClient.export_bucket(
+    c: AwClient,
+    bucket_id: str,
+) -> BucketsExport needs { http.Client } fails { AwError } {
+    let url = build_api_url(c.base_url, ["buckets", bucket_id.clone(), "export"], [])
+    let resp = ensure_status_ok(send_raw(c, http.ClientRequest.get(url), c.timeout_ms)?, false)?
+    decode_response_json<BucketsExport>(resp)?
+}
+
+/// Import a single bucket (`POST /api/0/import`).
+pub fn AwClient.import_bucket(c: AwClient, bucket: Bucket) needs { http.Client } fails { AwError } {
+    let buckets = Map.new<str, Bucket>()
+    buckets.insert(bucket.id.clone(), bucket.clone())
+    let url = build_api_url(c.base_url, ["import"], [])
+    let req = http.ClientRequest.post(url).with_json(BucketsExport { buckets })
+    let _ = ensure_status_ok(send_raw(c, move req, c.timeout_ms)?, false)?
+}
+
+/// Fetch all server settings as raw JSON (`GET /api/0/settings`).
+pub fn AwClient.get_settings(c: AwClient) -> std.json.Value needs { http.Client } fails { AwError } {
+    let url = build_api_url(c.base_url, ["settings"], [])
+    let resp = ensure_status_ok(send_raw(c, http.ClientRequest.get(url), c.timeout_ms)?, false)?
+    std.json.Value.parse_bytes(resp.body.view_of()) catch {
+        b => fail AwError.Decode { detail: b.format_in(resp.body.view_of()) }
+    }
+}
+
+/// Fetch one setting key as a JSON value (`GET /api/0/settings/{key}`).
+pub fn AwClient.get_setting(
+    c: AwClient,
+    key: str,
+) -> std.json.Value needs { http.Client } fails { AwError } {
+    let url = build_api_url(c.base_url, ["settings", key.clone()], [])
+    let resp = ensure_status_ok(send_raw(c, http.ClientRequest.get(url), c.timeout_ms)?, false)?
+    std.json.Value.parse_bytes(resp.body.view_of()) catch {
+        b => fail AwError.Decode { detail: b.format_in(resp.body.view_of()) }
+    }
+}
+
+/// Store a raw JSON string under `key` (`POST /api/0/settings/{key}`).
+pub fn AwClient.set_setting_raw(
+    c: AwClient,
+    key: str,
+    raw_json: str,
+) needs { http.Client } fails { AwError } {
+    let _ = std.json.Value.parse(raw_json) catch {
+        b => fail AwError.InvalidConfig { detail: "setting value is not valid JSON: ${b.format()}" }
+    }
+    let url = build_api_url(c.base_url, ["settings", key.clone()], [])
+    let req = http.ClientRequest.post(url).with_json_body(raw_json)
+    let _ = ensure_status_ok(send_raw(c, move req, c.timeout_ms)?, false)?
+}

@@ -1,0 +1,80 @@
+namespace aw_client
+
+/// Errors raised when acquiring a single-instance watcher lock.
+@derive(Eq, Show)
+pub enum LockError {
+    AlreadyRunning { name: str }
+    NoCacheDir
+    Io { detail: str }
+}
+
+/// Build the canonical lock file name `<name>-at-<host>-on-<port>`, normalizing `localhost`
+/// to `127.0.0.1` so watchers given either spelling contend on the same lock.
+pub fn single_instance_name(client_name: str, host: str, port: u16) -> str {
+    let norm_host = normalize_host(host)
+    "$client_name-at-$norm_host-on-$port"
+}
+
+/// Linear handle to an exclusive OS file lock preventing duplicate watcher instances.
+/// Being `linear`, the compiler refuses code that drops a `SingleInstance` without calling
+/// `SingleInstance.close(move lock)`.
+pub linear struct SingleInstance {
+    priv fd: std.os.Fd
+    priv lock_path: str
+}
+
+/// Path of the held lock file.
+pub fn SingleInstance.path(lock: SingleInstance) -> view str {
+    lock.lock_path
+}
+
+/// Acquire an exclusive non-blocking lock in `lock_dir` for `(client_name, host, port)`.
+pub fn SingleInstance.acquire_in(
+    lock_dir: str,
+    client_name: str,
+    host: str,
+    port: u16,
+) -> SingleInstance needs { std.sys.Fs } fails { LockError } {
+    std.sys.Fs.make_dir_all(lock_dir) catch {
+        e => fail LockError.Io { detail: "failed to create lock dir $lock_dir: ${e.kind.message()}" }
+    }
+    let instance = single_instance_name(client_name, host, port)
+    let lock_path = std.path.join(lock_dir, instance)
+    let fd = std.sys.Fs.open(lock_path, .ReadWriteCreate) catch {
+        e => fail LockError.Io { detail: "failed to open lock $lock_path: ${e.kind.message()}" }
+    }
+    try {
+        std.sys.Fs.lock(fd, .ExclusiveNonBlocking)?
+    } catch {
+        e => {
+            std.sys.Fs.close_quiet(move fd)
+            if e.kind is .WouldBlock {
+                fail LockError.AlreadyRunning { name: instance }
+            }
+            fail LockError.Io { detail: "failed to lock $lock_path: ${e.kind.message()}" }
+        }
+    }
+    SingleInstance { fd, lock_path }
+}
+
+/// Acquire the default ActivityWatch client lock under `<cache_dir>/activitywatch/client_locks`.
+pub fn SingleInstance.acquire(
+    client_name: str,
+    host: str,
+    port: u16,
+) -> SingleInstance needs { std.sys.Env, std.sys.Fs } fails { LockError } {
+    let .Some(cache_root) = std.sys.cache_dir() else {
+        fail LockError.NoCacheDir
+    }
+    let aw_cache = std.path.join(cache_root, "activitywatch")
+    let lock_dir = std.path.join(aw_cache, "client_locks")
+    SingleInstance.acquire_in(lock_dir, client_name, host, port)?
+}
+
+/// Release and close the single-instance lock descriptor.
+pub fn SingleInstance.close(move lock: SingleInstance) needs { std.sys.Fs } {
+    let SingleInstance { fd, lock_path: _ } = move lock
+    let unlocked = (try std.sys.Fs.lock(fd, .Unlock)).is_ok()
+    let _ = unlocked
+    std.sys.Fs.close_quiet(move fd)
+}

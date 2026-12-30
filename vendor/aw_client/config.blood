@@ -1,0 +1,158 @@
+namespace aw_client
+
+pub const DEFAULT_HOSTNAME: str = "127.0.0.1"
+pub const DEFAULT_PORT: u16 = 5600
+pub const DEFAULT_PORT_TESTING: u16 = 5666
+pub const DEFAULT_COMMIT_INTERVAL: f64 = 10.0
+pub const DEFAULT_COMMIT_INTERVAL_TESTING: f64 = 5.0
+
+/// Settings for one profile (`testing` or production) of `aw-client.toml`.
+@derive(Eq, Show)
+pub struct ClientConfig {
+    pub hostname: str
+    pub port: u16
+    pub commit_interval: f64
+}
+
+/// Built-in defaults matching `aw-client-python` and `aw-client-rust`.
+pub fn ClientConfig.default_for(testing: bool) -> ClientConfig {
+    ClientConfig {
+        hostname: DEFAULT_HOSTNAME
+        port: if testing { DEFAULT_PORT_TESTING } else { DEFAULT_PORT }
+        commit_interval: if testing { DEFAULT_COMMIT_INTERVAL_TESTING } else { DEFAULT_COMMIT_INTERVAL }
+    }
+}
+
+/// Failures raised while parsing `aw-client.toml`.
+@derive(Eq, Show)
+pub struct ConfigError {
+    pub detail: str
+}
+
+priv fn macos_config_root() -> Option<str> needs { std.sys.Env } {
+    let .Some(home) = std.sys.home_dir() else { return .None }
+    let library = std.path.join(home, "Library")
+    .Some(std.path.join(library, "Application Support"))
+}
+
+/// Path of `aw-client.toml`, matching `aw-core` (`<config_dir>/activitywatch/aw-client/aw-client.toml`,
+/// or `<LOCALAPPDATA>/activitywatch/activitywatch/aw-client/aw-client.toml` on Windows).
+/// `<config_dir>` is `~/Library/Application Support` on macOS, where `std.sys.config_dir()`
+/// would return `~/.config`.
+pub fn config_path() -> Option<str> needs { std.sys.Env } {
+    if std.sys.host_is_windows() {
+        let .Some(local_app_data) = std.sys.Env.var_non_empty("LOCALAPPDATA") else {
+            return .None
+        }
+        let p1 = std.path.join(local_app_data, "activitywatch")
+        let p2 = std.path.join(p1, "activitywatch")
+        let p3 = std.path.join(p2, "aw-client")
+        return .Some(std.path.join(p3, "aw-client.toml"))
+    }
+    let root_opt = if std.os.macos() { macos_config_root() } else { std.sys.config_dir() }
+    let .Some(cfg_root) = root_opt else { return .None }
+    let aw_dir = std.path.join(cfg_root, "activitywatch")
+    let client_dir = std.path.join(aw_dir, "aw-client")
+    .Some(std.path.join(client_dir, "aw-client.toml"))
+}
+
+priv fn parse_port_value(section_val: toml.Value, section_name: str) -> Option<u16> fails { ConfigError } {
+    if section_val.get("port") is .None {
+        return .None
+    }
+    if section_val.get_str("port") is .Some(port_str) {
+        let parsed = std.num.parse_u16(port_str.trim()) catch {
+            std.Malformed { .. } => fail ConfigError { detail: "[$section_name] port must be a valid port number" }
+            std.Overflow { .. } => fail ConfigError { detail: "[$section_name] port out of u16 range" }
+        }
+        if parsed == 0 {
+            fail ConfigError { detail: "[$section_name] port cannot be 0" }
+        }
+        return .Some(parsed)
+    }
+    if section_val.get_int("port") is .Some(port_int) {
+        if port_int <= 0 || port_int > 65535 {
+            fail ConfigError { detail: "[$section_name] port out of range 1..=65535" }
+        }
+        return .Some(port_int.to_u16())
+    }
+    fail ConfigError { detail: "[$section_name] port must be a string or integer port number" }
+}
+
+priv fn is_finite_non_negative(x: f64) -> bool {
+    if x.is_nan() || x < 0.0 { return false }
+    // Exclude +infinity (x - x is NaN for infinity).
+    !(x - x).is_nan()
+}
+
+priv fn parse_commit_interval_value(section_val: toml.Value, section_name: str) -> Option<f64> fails { ConfigError } {
+    if section_val.get("commit_interval") is .None {
+        return .None
+    }
+    let val: f64 = if section_val.get_int("commit_interval") is .Some(iv) {
+        iv.to_f64()
+    } else if section_val.get_float("commit_interval") is .Some(fv) {
+        fv
+    } else {
+        fail ConfigError { detail: "[$section_name] commit_interval must be a number" }
+    }
+    if !is_finite_non_negative(val) {
+        fail ConfigError { detail: "[$section_name] commit_interval must be a finite non-negative number" }
+    }
+    .Some(val)
+}
+
+/// Parse `aw-client.toml` text for either the production or `testing` profile.
+pub fn parse_config(raw: str, testing: bool) -> ClientConfig fails { ConfigError } {
+    let root = toml.parse(raw) catch {
+        e => fail ConfigError { detail: "invalid TOML: $e" }
+    }
+    let server_key = if testing { "server-testing" } else { "server" }
+    let client_key = if testing { "client-testing" } else { "client" }
+    let cfg = ClientConfig.default_for(testing)
+
+    if root.get(server_key) is .Some(_) {
+        let .Some(server_tbl) = root.get_table(server_key) else {
+            fail ConfigError { detail: "[$server_key] must be a table" }
+        }
+        if server_tbl.get("hostname") is .Some(_) {
+            let .Some(host) = server_tbl.get_str("hostname") else {
+                fail ConfigError { detail: "[$server_key] hostname must be a string" }
+            }
+            if host.trim().is_empty() {
+                fail ConfigError { detail: "[$server_key] hostname cannot be empty" }
+            }
+            cfg.hostname = host
+        }
+        if parse_port_value(server_tbl, server_key)? is .Some(p) {
+            cfg.port = p
+        }
+    }
+
+    if root.get(client_key) is .Some(_) {
+        let .Some(client_tbl) = root.get_table(client_key) else {
+            fail ConfigError { detail: "[$client_key] must be a table" }
+        }
+        if parse_commit_interval_value(client_tbl, client_key)? is .Some(interval) {
+            cfg.commit_interval = interval
+        }
+    }
+
+    cfg
+}
+
+/// Load `aw-client.toml` from disk, falling back to `ClientConfig.default_for(testing)` when
+/// the file is absent, unreadable, or malformed so a broken config never prevents a watcher
+/// from starting.
+pub fn load_config(testing: bool) -> ClientConfig needs { std.sys.Env, std.sys.Fs } {
+    let .Some(path) = config_path() else {
+        return ClientConfig.default_for(testing)
+    };
+    let raw = std.sys.Fs.read_text(path) catch {
+        std.sys.IoError { .. } => return ClientConfig.default_for(testing)
+        std.Malformed { .. } => return ClientConfig.default_for(testing)
+    }
+    parse_config(raw, testing) catch {
+        ConfigError { .. } => ClientConfig.default_for(testing)
+    }
+}

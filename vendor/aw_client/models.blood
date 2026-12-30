@@ -1,0 +1,229 @@
+namespace aw_client
+
+pub const EVENT_TYPE_WINDOW: str = "currentwindow"
+pub const EVENT_TYPE_AFK: str = "afkstatus"
+pub const EVENT_TYPE_WEB_TAB: str = "web.tab.current"
+pub const EVENT_TYPE_EDITOR: str = "app.editor.activity"
+
+/// Server metadata returned by `GET /api/0/info`.
+@derive(std.Json, Eq, Show)
+pub struct Info {
+    pub hostname: str
+    pub version: str
+    pub testing: bool
+    pub profile: str = "default"
+    pub device_id: str = ""
+}
+
+/// Optional start and end timestamps reported on bucket summaries.
+@derive(std.Json, Eq, Show)
+pub struct BucketMetadata {
+    @std.Json(omit_empty: true)
+    pub start: Option<str> = .None
+    @std.Json(omit_empty: true)
+    pub end: Option<str> = .None
+}
+
+/// One ActivityWatch event with an RFC 3339 UTC timestamp, duration in seconds,
+/// and arbitrary JSON payload (`data`).
+@derive(std.Json, Eq, Show)
+pub struct Event {
+    @std.Json(omit_empty: true)
+    pub id: Option<i64> = .None
+    pub timestamp: str
+    pub duration: f64 = 0.0
+    @std.Json(raw: true)
+    pub data: str = "{}"
+}
+
+/// Build an event at `ts` with a typed JSON payload `payload`.
+pub fn Event.from_data<T: std.Json>(ts: std.time.Timestamp, duration: f64, payload: T) -> Event {
+    Event {
+        id: .None
+        timestamp: std.time.format_rfc3339(ts)
+        duration
+        data: std.json.encode(payload)
+    }
+}
+
+/// Decode `ev.data` into a typed ActivityWatch schema struct.
+pub fn Event.decode_data<T: std.Json>(ev: Event) -> T fails { std.json.Bad } {
+    std.json.decode<T>(ev.data)?
+}
+
+/// Standard `currentwindow` payload (`aw-watcher-window`).
+@derive(std.Json, Eq, Show)
+pub struct WindowData {
+    pub app: str
+    pub title: str
+}
+
+/// Standard `afkstatus` payload (`aw-watcher-afk`: `"afk"` or `"not-afk"`).
+@derive(std.Json, Eq, Show)
+pub struct AfkData {
+    pub status: str
+}
+
+/// Standard `web.tab.current` payload (`aw-watcher-web`).
+@derive(std.Json, Eq, Show)
+pub struct WebTabData {
+    pub url: str
+    pub title: str
+    pub audible: bool = false
+    pub incognito: bool = false
+}
+
+/// Standard `app.editor.activity` payload (`aw-watcher-vscode` / `aw-watcher-vim`).
+@derive(std.Json, Eq, Show)
+pub struct EditorData {
+    pub file: str
+    pub project: str
+    pub language: str
+}
+
+/// ActivityWatch bucket metadata and optional exported events.
+@derive(std.Json, Eq, Show)
+pub struct Bucket {
+    pub id: str = ""
+    @std.Json(rename: "type")
+    pub bucket_type: str
+    pub client: str
+    pub hostname: str
+    @std.Json(omit_empty: true)
+    pub created: Option<str> = .None
+    @std.Json(raw: true)
+    pub data: str = "{}"
+    @std.Json(omit_empty: true)
+    pub metadata: Option<BucketMetadata> = .None
+    @std.Json(omit_empty: true)
+    pub events: Option<Vec<Event>> = .None
+    @std.Json(omit_empty: true)
+    pub last_updated: Option<str> = .None
+}
+
+/// Container used by `/api/0/export` and `/api/0/import`.
+@derive(std.Json, Eq, Show)
+pub struct BucketsExport {
+    pub buckets: Map<str, Bucket>
+}
+
+/// Half-open UTC query interval `[start, stop)`.
+@derive(Copy, Eq, Show)
+pub struct TimePeriod {
+    pub start: std.time.Timestamp
+    pub stop: std.time.Timestamp
+}
+
+/// Format an interval as `"<start_rfc3339>/<stop_rfc3339>"` for `/api/0/query`.
+pub fn TimePeriod.format(period: TimePeriod) -> str {
+    let start_s = std.time.format_rfc3339(period.start)
+    let stop_s = std.time.format_rfc3339(period.stop)
+    "$start_s/$stop_s"
+}
+
+priv fn json_values_semantic_eq(a: view std.json.Value, b: view std.json.Value) -> bool {
+    match a {
+        .Null => b is .Null
+        .Bool { value: av } => {
+            if b is .Bool { value: bv } { av == bv } else { false }
+        }
+        .Str { value: av } => {
+            if b is .Str { value: bv } { av == bv } else { false }
+        }
+        .Number { value: _ } => {
+            let af = a.as_f64()
+            let bf = b.as_f64()
+            if af is .Some(x) && bf is .Some(y) {
+                x == y
+            } else {
+                a == b
+            }
+        }
+        .List { items: xs } => {
+            if b is .List { items: ys } {
+                if xs.len() != ys.len() { return false }
+                for i in 0..xs.len() {
+                    if !json_values_semantic_eq(xs[i], ys[i]) { return false }
+                }
+                true
+            } else {
+                false
+            }
+        }
+        .Object { keys: ak, values: av } => {
+            if b is .Object { keys: bk, values: bv } {
+                if ak.len() != bk.len() { return false }
+                for i in 0..ak.len() {
+                    let key = ak[i]
+                    let .Some(b_val) = b.get_view(key) else { return false }
+                    if !json_values_semantic_eq(av[i], b_val) { return false }
+                }
+                true
+            } else {
+                false
+            }
+        }
+    }
+}
+
+/// Compare two raw JSON payloads semantically (ignoring whitespace and object key order).
+pub fn json_data_equal(left: str, right: str) -> bool {
+    if left == right { return true }
+    let lv = std.json.Value.parse(left) catch { std.json.Bad { .. } => return false }
+    let rv = std.json.Value.parse(right) catch { std.json.Bad { .. } => return false }
+    json_values_semantic_eq(lv, rv)
+}
+
+priv fn seconds_to_ns_checked(seconds: f64) -> Option<i64> {
+    if seconds.is_nan() || seconds < -9_000_000_000.0 || seconds > 9_000_000_000.0 {
+        return .None
+    }
+    let scaled = seconds * 1_000_000_000.0
+    let rounded = if scaled >= 0.0 { scaled + 0.5 } else { scaled - 0.5 }
+    .Some(rounded.to_i64())
+}
+
+/// Merge `hb` into `last_event` when their JSON `data` matches and `hb` falls within `pulsetime`
+/// seconds after `last_event`'s end, matching `aw_transform::heartbeat`.
+pub fn heartbeat_merge(last_event: Event, hb: Event, pulsetime: f64) -> Option<Event> {
+    if pulsetime < 0.0 || !json_data_equal(last_event.data, hb.data) {
+        return .None
+    }
+    let last_start = std.time.parse_rfc3339(last_event.timestamp) catch {
+        std.Malformed { .. } => return .None
+    }
+    let hb_start = std.time.parse_rfc3339(hb.timestamp) catch {
+        std.Malformed { .. } => return .None
+    }
+    let .Some(last_dur_ns) = seconds_to_ns_checked(last_event.duration) else { return .None }
+    let .Some(hb_dur_ns) = seconds_to_ns_checked(hb.duration) else { return .None }
+    let .Some(pulse_ns) = seconds_to_ns_checked(pulsetime) else { return .None }
+
+    let last_end_ns = last_start.ns.checked_add(last_dur_ns) catch {
+        std.Overflow { .. } => return .None
+    }
+    let hb_end_ns = hb_start.ns.checked_add(hb_dur_ns) catch {
+        std.Overflow { .. } => return .None
+    }
+    let allowed_end_ns = last_end_ns.checked_add(pulse_ns) catch {
+        std.Overflow { .. } => return .None
+    }
+
+    if last_start.ns > hb_start.ns { return .None }
+    if hb_start.ns > allowed_end_ns { return .None }
+
+    let merged_start_ns = if hb_start.ns < last_start.ns { hb_start.ns } else { last_start.ns }
+    let merged_end_ns = if last_end_ns > hb_end_ns { last_end_ns } else { hb_end_ns }
+    let span_ns = merged_end_ns.checked_sub(merged_start_ns) catch {
+        std.Overflow { .. } => return .None
+    }
+    if span_ns < 0 { return .None }
+
+    let merged_ts = std.time.Timestamp { ns: merged_start_ns }
+    .Some(Event {
+        id: .None
+        timestamp: std.time.format_rfc3339(merged_ts)
+        duration: span_ns.to_f64() / 1_000_000_000.0
+        data: last_event.data.clone()
+    })
+}

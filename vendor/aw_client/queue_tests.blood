@@ -1,0 +1,145 @@
+namespace aw_client
+
+@derive(Copy, Eq, Show)
+priv struct RecreateCounters {
+    bucket_creates: u64 = 0
+    heartbeat_calls: u64 = 0
+}
+
+priv layer RecreateOn404Client(
+    move state: std.sync.Shared<std.sync.Mutex<RecreateCounters>>,
+): http.Client needs { http.Client } {
+    fn open(req: http.ClientRequest) -> http.OpenedResponse fails { http.ClientError } {
+        let target_url = std.sync.Shared.with_mutex(state, { mut s =>
+            if req.url.ends_with("/buckets/aw-watcher-afk_mac") {
+                s.bucket_creates += 1
+                "http://127.0.0.1:5666/__stub/ok"
+            } else if req.url.contains("/heartbeat") {
+                s.heartbeat_calls += 1
+                if s.heartbeat_calls == 1 {
+                    "http://127.0.0.1:5666/__stub/missing"
+                } else {
+                    "http://127.0.0.1:5666/__stub/ok"
+                }
+            } else {
+                "http://127.0.0.1:5666/__stub/ok"
+            }
+        })
+        http.Client.open(http.ClientRequest.post(target_url))?
+    }
+    ..
+}
+
+test "RequestQueue pre-merges heartbeats, persists pending on close, survives outage, and recreates 404 buckets" {
+    provide {
+        http.Client.Stub(.empty()),
+        std.sys.MemFs,
+        std.sys.Env.Test,
+    } {
+        std.sys.Env.Test.set_hostname("mac")
+        http.ClientStubCtrl.on_post("/__stub/ok", 200, "{}")
+        http.ClientStubCtrl.on_post("/__stub/missing", 404, r#"{"message":"NoSuchBucket"}"#)
+        let client = AwClient.local("aw-watcher-afk", true)?
+        let q_path = "/state/queues/aw-watcher-afk.testing.jsonl"
+
+        // Phase 1: pre-merge two 2s heartbeats in memory (commit_interval = 10s), then close.
+        {
+            let q1 = RequestQueue.open_at(client, q_path, 10.0)?
+            defer RequestQueue.close_quiet(move q1)
+            q1.register_bucket("aw-watcher-afk_mac", EVENT_TYPE_AFK)
+
+            let t0 = std.time.Timestamp { ns: 1_700_000_000 * 1_000_000_000 }
+            let t1 = std.time.Timestamp { ns: (1_700_000_000 + 3) * 1_000_000_000 }
+            q1.heartbeat("aw-watcher-afk_mac", Event.from_data(t0, 2.0, AfkData { status: "not-afk" }), 5.0)?
+            q1.heartbeat("aw-watcher-afk_mac", Event.from_data(t1, 2.0, AfkData { status: "not-afk" }), 5.0)?
+            assert q1.pending_count() == 1
+            assert q1.queued_count() == 0
+        }
+
+        // Phase 2: reopen after restart while server is unreachable -> items remain queued.
+        http.ClientStubCtrl.on_error(.Post, .Prefix { prefix: "/api/0/" }, .Connect { detail: "connection refused" })
+        {
+            let q2 = RequestQueue.open_at(client, q_path, 10.0)?
+            defer RequestQueue.close_quiet(move q2)
+            assert q2.queued_count() == 1
+
+            let offline_report = q2.drain()?
+            assert !offline_report.connected
+            assert offline_report.delivered == 0
+            assert offline_report.remaining == 1
+        }
+    }
+
+    // Phase 3: custom stateful http.Client layer returns 404 on first heartbeat, verifying
+    // that RequestQueue recreates the vanished bucket and retries delivery to completion.
+    let counters = std.sync.Shared.new_mutex(RecreateCounters {})
+    defer std.sync.Shared.release_mutex(move counters)
+    let counters_for_layer = counters.share()
+    provide {
+        http.Client.Stub(.empty()),
+        RecreateOn404Client(move counters_for_layer),
+        std.sys.MemFs,
+        std.sys.Env.Test,
+    } {
+        std.sys.Env.Test.set_hostname("mac")
+        http.ClientStubCtrl.on_post("/__stub/ok", 200, "{}")
+        http.ClientStubCtrl.on_post("/__stub/missing", 404, r#"{"message":"NoSuchBucket"}"#)
+        let client = AwClient.local("aw-watcher-afk", true)?
+        let q_path = "/state/queues/aw-watcher-afk.testing.jsonl"
+
+        {
+            let q = RequestQueue.open_at(client, q_path, 5.0)?
+            defer RequestQueue.close_quiet(move q)
+            q.register_bucket("aw-watcher-afk_mac", EVENT_TYPE_AFK)
+            let t0 = std.time.Timestamp { ns: 1_700_000_000 * 1_000_000_000 }
+            q.heartbeat("aw-watcher-afk_mac", Event.from_data(t0, 6.0, AfkData { status: "not-afk" }), 10.0)?
+            assert q.queued_count() == 1
+
+            let report = q.drain()?
+            assert report.connected
+            assert report.delivered == 1
+            assert report.remaining == 0
+        }
+
+        // Queue file was compacted back to empty once caught up.
+        assert std.sys.Fs.read_text(q_path)? == ""
+        assert std.sys.Fs.read_text("$q_path.offset")? == "0\n"
+    }
+    let snap = std.sync.Shared.with_mutex(counters, { c => c })
+    // 1 initial bucket create on sync + 1 bucket recreate after 404 = 2 creates; 1 failed (404) + 1 retried (200) = 2 heartbeats.
+    assert snap.bucket_creates == 2
+    assert snap.heartbeat_calls == 2
+}
+
+test "RequestQueue tracks each pending bucket once across commit intervals and payload changes" {
+    provide {
+        http.Client.Stub(.empty()),
+        std.sys.MemFs,
+        std.sys.Env.Test,
+    } {
+        let client = AwClient.local("aw-watcher-afk", true)?
+        let q = RequestQueue.open_at(client, "/state/queues/order.jsonl", 4.0)?
+        defer RequestQueue.close_quiet(move q)
+
+        // Every third heartbeat reaches the 4s commit interval and is persisted.
+        for i in 0..12 {
+            let at = std.time.Timestamp { ns: (1_700_000_000 + i.to_i64() * 2) * 1_000_000_000 }
+            q.heartbeat("afk", Event.from_data(at, 0.0, AfkData { status: "not-afk" }), 5.0)?
+        }
+        assert q.queued_count() == 4
+        assert q.pending_order.len() == 1
+
+        // Each payload change persists the previous heartbeat and starts a new pending one.
+        for i in 0..4 {
+            let at = std.time.Timestamp { ns: (1_700_000_100 + i.to_i64()) * 1_000_000_000 }
+            q.heartbeat("afk", Event.from_data(at, 0.0, AfkData { status: "status-$i" }), 5.0)?
+        }
+        assert q.queued_count() == 7
+        assert q.pending_count() == 1
+        assert q.pending_order.len() == 1
+
+        q.flush_pending()?
+        assert q.queued_count() == 8
+        assert q.pending_count() == 0
+    }
+}
