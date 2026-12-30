@@ -1,6 +1,6 @@
 Package {
     name: "aw_watcher_spotify"
-    version: "0.1.0"
+    version: "0.1.1"
     entry: "aw_watcher_spotify.main"
     deps: [
         Dep { name: "spotify", source: .Path { path: "../spotify" }, caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler] }

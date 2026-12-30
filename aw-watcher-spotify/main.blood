@@ -1,12 +1,12 @@
 namespace aw_watcher_spotify
 
-pub const VERSION: str = "0.1.0"
+pub const VERSION: str = "0.1.1"
 priv const LOGIN_TIMEOUT_MS: u64 = 300_000
 priv const NS_PER_MS: u64 = 1_000_000
 
 /// Records what you play on Spotify in ActivityWatch.
 @derive(cli.Command, Eq, Show)
-@cli.Command(name: "aw-watcher-spotify", version: "0.1.0")
+@cli.Command(name: "aw-watcher-spotify", version: "0.1.1")
 pub struct Cli {
     @cli.Command(long: "testing", help: "Use the testing server (port 5666) and a separate queue")
     pub testing: bool = false
